@@ -485,6 +485,17 @@ import Combine
             }
         } else { begin(profile) }
     }
+    // In the proxy-only trial the installed packet component still pins
+    // the previous core. Leave packet mode, recovery and diagnostics on it.
+    nonisolated static func sessionCore(_ original: URL, packetTunnel: Bool) -> URL {
+        #if CLEARLINE_PROXY_TRIAL
+        if !packetTunnel && original == CoreRPC.coreURL {
+            return original.deletingLastPathComponent().appendingPathComponent("clearline-proxy-core")
+        }
+        #endif
+        return original
+    }
+
     private func begin(_ profile: Profile) {
         clearExitVerification(); clearSpeedTest(); networkCheckTask?.cancel()
         coreSupportsRetention = false; transportReady = false; proxyApplied = false; proxyRetainedDuringRecovery = false; packetTunnelActive = false
@@ -493,7 +504,8 @@ import Combine
         state = backoff.attempts > 0 ? .reconnecting : .connecting; message = "正在验证加密连接…"
         lastFailureRetryable = true; statusNote = nil; waitingForNetwork = false
         latency = nil; connectedAt = nil; upload = 0; download = 0
-        let child = JSONChild(executable: coreExecutable, arguments: ["run"])
+        let executable = Self.sessionCore(coreExecutable, packetTunnel: usesPacketTunnel)
+        let child = JSONChild(executable: executable, arguments: ["run"])
         core = child
         child.onEvent = { [weak self] event in guard let self, self.session == token else { return }; self.coreEvent(event, token: token) }
         child.onExit = { [weak self] code in

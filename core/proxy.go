@@ -118,6 +118,21 @@ func (w countWriter) Write(b []byte) (int, error) {
 	w.counter.Add(int64(n))
 	return n, e
 }
+
+// A CONNECT passes through two relays in each direction. Reuse scratch
+// space across streams without retaining any payload after a stream ends.
+// A reader-only wrapper prevents TCPConn.WriteTo from allocating its own
+// fallback buffer when the destination is a counting writer.
+type relayBuffer [32 * 1024]byte
+
+var relayBuffers = sync.Pool{New: func() any { return new(relayBuffer) }}
+
+func relayBytes(dst io.Writer, src io.Reader, count *atomic.Int64) (int64, error) {
+	b := relayBuffers.Get().(*relayBuffer)
+	defer func() { clear(b[:]); relayBuffers.Put(b) }()
+	return io.CopyBuffer(countWriter{dst, count}, struct{ io.Reader }{src}, b[:])
+}
+
 func (p *Proxy) bridge(client net.Conn, reader io.Reader, upstream net.Conn) {
 	p.connections.Store(client, true)
 	p.connections.Store(upstream, true)
@@ -127,14 +142,14 @@ func (p *Proxy) bridge(client net.Conn, reader io.Reader, upstream net.Conn) {
 	defer upstream.Close()
 	done := make(chan struct{}, 2)
 	go func() {
-		io.Copy(countWriter{upstream, &p.up}, reader)
+		relayBytes(upstream, reader, &p.up)
 		if x, ok := upstream.(interface{ CloseWrite() error }); ok {
 			x.CloseWrite()
 		}
 		done <- struct{}{}
 	}()
 	go func() {
-		io.Copy(countWriter{client, &p.down}, upstream)
+		relayBytes(client, upstream, &p.down)
 		if x, ok := client.(interface{ CloseWrite() error }); ok {
 			x.CloseWrite()
 		}
