@@ -102,7 +102,7 @@ for component in components:
     component['BundleIsRelocatable'] = False
 with open(sys.argv[1], 'wb') as f: plistlib.dump(components, f)
 PYCOMP
-pkgbuild --root "$app_payload" --component-plist "$installer_parts/components.plist" --ownership recommended --scripts "$installer_parts/scripts" --identifier org.clearline.client.pkg --version 0.3.0.14 "$installer_parts/ClearlineApplication.pkg" >/dev/null
+pkgbuild --root "$app_payload" --component-plist "$installer_parts/components.plist" --ownership recommended --scripts "$installer_parts/scripts" --identifier org.clearline.client.pkg --version 0.3.0.15 "$installer_parts/ClearlineApplication.pkg" >/dev/null
 cp "$app/Contents/Resources/ClearlineSystemTunnel.pkg" "$installer_parts/"
 productbuild --synthesize --product Resources/InstallerRequirements.plist --package "$installer_parts/ClearlineApplication.pkg" --package "$installer_parts/ClearlineSystemTunnel.pkg" "$installer_parts/distribution.xml" >/dev/null
 python3 - "$installer_parts/distribution.xml" <<'PYTITLE'

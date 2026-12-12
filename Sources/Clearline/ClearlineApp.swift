@@ -105,6 +105,8 @@ private struct RoutingModeMenu: View {
                 set: { if $0 { model.setRoutingMode(mode) } }
             )).disabled(model.busy || model.loadingProfiles)
         }
+        Divider()
+        Button("直连域名…") { DirectDomainEditor.show() }.disabled(model.busy)
     }
 }
 
