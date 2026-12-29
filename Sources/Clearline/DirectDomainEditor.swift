@@ -10,7 +10,7 @@ enum DirectDomainEditor {
             guard !lists.isEmpty else { throw NetworkFailure.preferences("没有可编辑的网络服务。") }
             let alert = NSAlert()
             alert.messageText = "直连域名"
-            alert.informativeText = "修改所选网络的系统代理例外，断开轻连后仍保留。内网站点需要先连上对应 VPN。"
+            alert.informativeText = "修改后请重新连接轻连。规则保存在所选网络的系统代理例外中，断开后仍保留。访问内网需先连接相应 VPN。"
             let picker = NSPopUpButton()
             picker.addItems(withTitles: lists.map(\.name))
             picker.selectItem(at: lists.firstIndex { $0.name == "Wi-Fi" } ?? 0)

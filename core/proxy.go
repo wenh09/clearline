@@ -140,27 +140,58 @@ func (p *Proxy) bridge(client net.Conn, reader io.Reader, upstream net.Conn) {
 	defer p.connections.Delete(upstream)
 	defer client.Close()
 	defer upstream.Close()
-	done := make(chan struct{}, 2)
-	go func() {
-		relayBytes(upstream, reader, &p.up)
-		if x, ok := upstream.(interface{ CloseWrite() error }); ok {
-			x.CloseWrite()
+	relayTCP(p.closed, client, reader, upstream, &p.up, &p.down)
+}
+
+const halfCloseIdle = 60 * time.Second
+
+// The caller owns both ends and closes them on return. A FIN is not a
+// signal to discard a response still in transit. Only start the quiet
+// timer after one direction has ended, never on a healthy idle WebSocket.
+func relayTCP(stop <-chan struct{}, local net.Conn, reader io.Reader, remote net.Conn, up, down *atomic.Int64) {
+	var progress atomic.Int64
+	done := make(chan error, 2)
+	copyHalf := func(dst net.Conn, src io.Reader, bytes *atomic.Int64) {
+		var out io.Writer = dst
+		if bytes != nil {
+			out = countWriter{dst, bytes}
 		}
-		done <- struct{}{}
-	}()
-	go func() {
-		relayBytes(client, upstream, &p.down)
-		if x, ok := client.(interface{ CloseWrite() error }); ok {
-			x.CloseWrite()
+		_, err := relayBytes(out, src, &progress)
+		if err == nil {
+			if x, ok := dst.(interface{ CloseWrite() error }); ok {
+				_ = x.CloseWrite()
+			}
 		}
-		done <- struct{}{}
-	}()
-	select {
-	case <-done:
-	case <-p.closed:
+		done <- err
 	}
-	client.SetDeadline(time.Now().Add(2 * time.Second))
-	upstream.SetDeadline(time.Now().Add(2 * time.Second))
+	go copyHalf(remote, reader, up)
+	go copyHalf(local, remote, down)
+	select {
+	case err := <-done:
+		if err != nil {
+			return
+		}
+	case <-stop:
+		return
+	}
+	previous := progress.Load()
+	t := time.NewTimer(halfCloseIdle)
+	defer t.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-stop:
+			return
+		case <-t.C:
+			current := progress.Load()
+			if current == previous {
+				return
+			}
+			previous = current
+			t.Reset(halfCloseIdle)
+		}
+	}
 }
 func stripHop(h http.Header) {
 	for _, s := range strings.Split(h.Get("Connection"), ",") {

@@ -20,3 +20,7 @@ func (p *physicalTunnel) DialContext(context.Context, string, string) (net.Conn,
 }
 
 func (p *physicalTunnel) useTunnelDNS(Tunnel) {}
+
+func captureOriginalDNS(context.Context) (*originalDNS, error) {
+	return nil, errors.New("系统隧道仅支持 macOS")
+}

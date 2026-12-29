@@ -60,7 +60,6 @@ import SwiftUI
             }
             Divider()
             HStack {
-                Button("让 AI 协助") { cloud.copyAssistantInstructions() }
                 Spacer()
                 if cloud.authorized {
                     Button("重新授权") { cloud.restartAuthorization() }.disabled(!cloud.canRestartAuthorization)
@@ -185,7 +184,7 @@ import SwiftUI
         VStack(alignment: .leading, spacing: 16) {
             Text(app.networkPreflight?.title ?? "连接前检查").font(.title2.weight(.semibold))
             if let report = app.networkPreflight {
-                Text(app.usesPacketTunnel ? "其他系统代理或 VPN 可能覆盖 AI 分流。请先停用，再重新检查。" : report.explanation).fixedSize(horizontal: false, vertical: true)
+                Text("其他代理或 VPN 可能接管了服务器连接。请先解决冲突，再重新检查。").fixedSize(horizontal: false, vertical: true)
                 if report.serverUsesVPNRoute, let address = report.bypassAddress {
                     Text("服务器入口：" + address).font(.callout).textSelection(.enabled)
                     Button("复制入口直连地址") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(address, forType: .string) }
@@ -195,7 +194,6 @@ import SwiftUI
             HStack {
                 Button("暂不连接") { app.cancelNetworkCheck() }
                 Spacer()
-                if !app.usesPacketTunnel { Button("继续尝试") { app.continueAfterNetworkCheck() } }
                 Button("重新检查") { app.connect() }.buttonStyle(.borderedProminent)
             }.controlSize(.large)
         }.padding(24).frame(width: 460)

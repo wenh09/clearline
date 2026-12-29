@@ -7,24 +7,12 @@ import Combine
 @MainActor final class AppModel: ObservableObject {
     enum State: String { case idle = "准备连接", connecting = "正在连接", connected = "已连接", reconnecting = "正在恢复连接", disconnecting = "正在断开", failed = "连接未完成" }
     @Published var profiles: [Profile] = []
-    enum RoutingMode: String, CaseIterable, Identifiable {
-        case ai, all
-        var id: String { rawValue }
-        var title: String { self == .ai ? "AI 分流" : "普通代理" }
-        var help: String { self == .ai ? "Claude、Codex 和所需登录域名经美国服务器；其他网站沿用系统 DNS 和网络。" : "浏览器等遵循系统代理的连接经服务器；DNS 和 UDP 沿用系统设置。" }
-        var coreMode: String { self == .ai ? "ai" : "all" }
-        static func restoring(_ stored: String?) -> Self { stored == "global" ? .ai : Self(rawValue: stored ?? "") ?? .ai }
-    }
-    @Published private(set) var routingMode = RoutingMode.restoring(UserDefaults.standard.string(forKey: "routingMode"))
-    var routingCaption: String { routingMode == .ai ? "AI 分流 · 美国" : "普通代理 · 美国" }
-    var usesPacketTunnel: Bool { routingMode == .ai }
-    var protectionNote: String { packetTunnelActive ? "AI 分流 · 指定域名 DNS / UDP 已保护" : "普通代理 · DNS / UDP 沿用系统设置" }
+    // The client has one routing policy. Ignore legacy defaults, including on retry.
+    static let routingMode = "full"
+    let protectionNote = "全局代理已开启，白名单和内网直连"
+    private let readExceptions: () throws -> [String]
     @Published var needsTunnelApproval = false
     @Published private(set) var packetTunnelActive = false
-    @Published private(set) var systemProxyActive = false
-    private let proxyInspector: (Int) -> Bool
-    private var proxyOwnershipTask: Task<Void, Never>?
-    var proxyOwnershipNote: String? { connected && !usesPacketTunnel && !systemProxyActive ? "服务器通道已连接；其他 VPN 或代理仍在接管系统流量。" : nil }
     @Published var showTunnelDiagnostic = false
     @Published private(set) var diagnosticRunning = false
     @Published private(set) var diagnosticStage = "idle"
@@ -64,8 +52,8 @@ import Combine
         diagnosticMessage = "检测已取消"; diagnosticStage = "cancelled"
     }
     private let preparePacketTunnel: () throws -> Bool
-    private func prepareAITunnel() -> Bool {
-        guard usesPacketTunnel else { return true }
+    private var recoveryPending = false
+    private func prepareSystemTunnel() -> Bool {
         do {
             guard try preparePacketTunnel() else { needsTunnelApproval = true; return false }
             return true
@@ -73,45 +61,22 @@ import Combine
     }
     func finishTunnelInstallation() {
         needsTunnelApproval = false
-        if diagnosticPending { diagnosticPending = false; startTunnelDiagnostic() }
-        else {
-            if connected { setRoutingMode(.ai, force: true) } else { routingMode = .ai; UserDefaults.standard.set("ai", forKey: "routingMode"); connect() }
+        if recoveryPending {
+            recoveryPending = false
+            recover()
+        } else if diagnosticPending {
+            diagnosticPending = false
+            startTunnelDiagnostic()
+        } else {
+            connect()
         }
+    }
+    func cancelTunnelInstallation() {
+        diagnosticPending = false
+        recoveryPending = false
+        needsTunnelApproval = false
     }
 
-    func setRoutingMode(_ mode: RoutingMode, force: Bool = false) {
-        guard (mode != routingMode || force), !busy, !loadingProfiles, !diagnosticRunning else { return }
-        let previous = routingMode
-        routingMode = mode; UserDefaults.standard.set(mode.rawValue, forKey: "routingMode")
-        if connected && !prepareAITunnel() { routingMode = previous; UserDefaults.standard.set(previous.rawValue, forKey: "routingMode"); return }
-        guard connected, let profile = selected else { return }
-        // Retire callbacks from the old session before restoring its proxy.
-        // If restoration fails, retain both the live tunnel and its old scope.
-        wantsConnection = true; backoff.reset()
-        retryTask?.cancel(); connectTimeout?.cancel(); session = UUID()
-        state = .disconnecting
-        let token = session
-        startProgress(.switching, phase: .restoring)
-        Task {
-            let restored = await clean()
-            guard session == token, wantsConnection else { return }
-            guard restored else {
-                routingMode = previous; UserDefaults.standard.set(previous.rawValue, forKey: "routingMode")
-                finishProgress(); statusNote = message; state = .connected
-                return
-            }
-            if usesPacketTunnel {
-                let shadowrocket = NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == "com.liguangming.Shadowrocket" }
-                let report = await preflightInspector(profile, nil, shadowrocket)
-                guard session == token, wantsConnection else { return }
-                if report.requiresAcknowledgement {
-                    fail("其他 VPN 或代理仍在接管网络，AI 分流未启用。"); return
-                }
-            }
-            begin(profile)
-        }
-    }
-    static let defaultDomains = (try? String(contentsOf: Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/ai-domains.txt"), encoding: .utf8)) ?? "claude.ai\nclaude.com\nanthropic.com\nclaudeusercontent.com\nclaudemcpcontent.com\nchatgpt.com\nopenai.com\noaistatic.com\noaiusercontent.com\noaistatsig.com\ncdn.openaimerge.com\nchallenges.cloudflare.com\ncdn.workos.com\nforwarder.workos.com\nfrontend-apps-multi-region.workos.com\nimages.workoscdn.com\nsetup.workos.com\nworkos.imgix.net"
     private let reconnect = true
     @Published var state: State = .idle
     @Published var message = ""
@@ -120,6 +85,18 @@ import Combine
     @Published var httpPort: Int?
     @Published var upload: Int64 = 0
     @Published var download: Int64 = 0
+    // The local status file gets aggregate high-water and overload counters only.
+    private var flowCounts: [String: Int]?
+    private func recordFlows(_ values: [String: Any]) {
+        var counts: [String: Int] = [:]
+        for key in ["Peak", "RefusedTCP", "LimitedUDP", "LimitedDNS", "ReclaimedUDP"] {
+            if let n = values[key] as? NSNumber { counts[key] = n.intValue }
+        }
+        if (counts["LimitedUDP"] ?? 0) > 0 && (flowCounts?["LimitedUDP"] ?? 0) == 0 {
+            log("已限制突发 UDP 请求，为其他连接保留容量")
+        }
+        flowCounts = counts
+    }
     @Published var connectedAt: Date?
     struct ExitVerification {
         let ip: String
@@ -195,10 +172,10 @@ import Combine
     func startSpeedTest() {
         guard !busy, !diagnosticRunning, !isSpeedTesting, !isVerifyingExit else { return }
         clearSpeedTest()
-        let id = UUID().uuidString; speedRequestID = id; isSpeedTesting = true; speedStage = "Claude 连通性"
+        let id = UUID().uuidString; speedRequestID = id; isSpeedTesting = true; speedStage = "正在检测网络"
         do {
             if connected, let core {
-                try core.send(["action": "speedTest", "id": id])
+                try core.send(["action": "speedTest", "id": id, "skipClaude": true])
             } else {
                 let child = JSONChild(executable: CoreRPC.coreURL, arguments: ["speedDirect"])
                 directSpeedCore = child
@@ -244,8 +221,7 @@ import Combine
         if event["event"] as? String == "speedProgress" {
             guard !isCancellingSpeed else { return }
             switch event["stage"] as? String {
-            case "claude": speedStage = "正在检测 Claude"
-            case "ordinary": speedStage = "正在检测普通网络"
+            case "ordinary": speedStage = "正在检测网络响应"
             case "download": speedStage = "正在下载采样"; speedBytes = event["bytes"] as? Int ?? 0
             default: break
             }
@@ -363,17 +339,16 @@ import Combine
          saveProfiles: @escaping ([Profile]) throws -> Void = KeychainStore.save,
          validateProfile: ((Profile) async throws -> Void)? = nil,
          preparePacketTunnel: @escaping () throws -> Bool = TunnelService.prepare,
-         proxyInspector: @escaping (Int) -> Bool = ProxySnapshot.ownsSystemProxy,
+         readExceptions: @escaping () throws -> [String] = ProxySnapshot.currentExceptions,
          tunnelRecoveryPending: @escaping () -> Bool = { [TunnelNetwork.journalPath, TunnelNetwork.legacyJournalPath].contains { FileManager.default.fileExists(atPath: $0) } }) {
         self.tunnelRecoveryPending = tunnelRecoveryPending
-        self.proxyInspector = proxyInspector
+        self.readExceptions = readExceptions
         self.preparePacketTunnel = preparePacketTunnel
         self.assistantStatus = assistantStatus ?? .shared
         self.preflightInspector = preflight; self.profileSaver = saveProfiles
         self.profileValidator = validateProfile ?? { profile in _ = try await CoreRPC.call("validate", ["profile": CoreRPC.dictionary(profile)]) }
         self.configurationLoader = configurationLoader; self.coreExecutable = coreExecutable; self.agentExecutable = agentExecutable
         self.recoveryFile = recoveryFile; self.reconnectPause = reconnectPause; self.connectionCheckPause = connectionCheckPause
-        if ["claude", "global"].contains(UserDefaults.standard.string(forKey: "routingMode") ?? "") { UserDefaults.standard.set("ai", forKey: "routingMode") }
         reloadProfiles()
         statusObserver = objectWillChange.sink { [weak self] _ in
             guard let self, !self.statusUpdatePending else { return }
@@ -462,15 +437,10 @@ import Combine
             startConnection()
         }
     }
-    func continueAfterNetworkCheck() {
-        guard !checkingPreflight, !connected, !busy else { return }
-        guard !usesPacketTunnel || networkPreflight?.requiresAcknowledgement != true else { return }
-        showNetworkCheck = false; startConnection()
-    }
     func cancelNetworkCheck() { showNetworkCheck = false; networkPreflight = nil }
     private func startConnection() {
         guard let profile = selected else { return }
-        guard prepareAITunnel() else { return }
+        guard prepareSystemTunnel() else { return }
         wantsConnection = true; backoff.reset(); waitingForNetwork = false
         session = UUID(); let token = session
         startProgress(.connect, phase: core != nil || recoveryNeeded ? .restoring : .server)
@@ -485,15 +455,12 @@ import Combine
             }
         } else { begin(profile) }
     }
-    // In the proxy-only trial the installed packet component still pins
-    // the previous core. Leave packet mode, recovery and diagnostics on it.
-    nonisolated static func sessionCore(_ original: URL, packetTunnel: Bool) -> URL {
-        #if CLEARLINE_PROXY_TRIAL
-        if !packetTunnel && original == CoreRPC.coreURL {
-            return original.deletingLastPathComponent().appendingPathComponent("clearline-proxy-core")
-        }
-        #endif
-        return original
+    func sessionRequest(for profile: Profile) throws -> [String: Any] {
+        ["profile": try CoreRPC.dictionary(profile),
+         "alternatives": try CoreRPC.dictionary(profiles.filter { $0.id != profile.id }),
+         "preferredID": preferredProfileID ?? "",
+         "routingMode": Self.routingMode, "packetTunnel": true,
+         "bypass": try readExceptions()]
     }
 
     private func begin(_ profile: Profile) {
@@ -503,9 +470,8 @@ import Combine
         session = UUID(); let token = session
         state = backoff.attempts > 0 ? .reconnecting : .connecting; message = "正在验证加密连接…"
         lastFailureRetryable = true; statusNote = nil; waitingForNetwork = false
-        latency = nil; connectedAt = nil; upload = 0; download = 0
-        let executable = Self.sessionCore(coreExecutable, packetTunnel: usesPacketTunnel)
-        let child = JSONChild(executable: executable, arguments: ["run"])
+        latency = nil; connectedAt = nil; upload = 0; download = 0; flowCounts = nil
+        let child = JSONChild(executable: coreExecutable, arguments: ["run"])
         core = child
         child.onEvent = { [weak self] event in guard let self, self.session == token else { return }; self.coreEvent(event, token: token) }
         child.onExit = { [weak self] code in
@@ -514,7 +480,9 @@ import Combine
             if self.reconnect && self.lastFailureRetryable { self.scheduleReconnect() } else { self.fail(self.statusNote ?? "连接已中断，请检查服务器和网络。") }
         }
         do {
-            try child.start(); try child.send(["profile": CoreRPC.dictionary(profile), "alternatives": CoreRPC.dictionary(profiles.filter { $0.id != profile.id }), "preferredID": preferredProfileID ?? "", "routingMode": routingMode.coreMode, "proxyDomains": Self.defaultDomains.components(separatedBy: .newlines), "packetTunnel": usesPacketTunnel])
+            let request = try sessionRequest(for: profile)
+            try child.start()
+            try child.send(request)
             log("开始连接 · " + profile.protocolName)
             armConnectTimeout(token)
         } catch { fail("连接内核启动失败：" + error.localizedDescription) }
@@ -551,8 +519,8 @@ import Combine
             latency = event["latencyMs"] as? Int; lastHealthAt = Date(); retryUntil = nil; statusNote = nil
             if proxyApplied { finishReadyConnection() } else { advanceProgress(.applying) }
         case "ready":
-            packetTunnelActive = usesPacketTunnel && event["packetTunnel"] as? Bool == true
-            guard !usesPacketTunnel || packetTunnelActive else { fail("系统隧道未接管 DNS/UDP，已停止连接以避免误报保护状态。"); return }
+            packetTunnelActive = event["packetTunnel"] as? Bool == true
+            guard packetTunnelActive else { fail("系统隧道未接管 DNS/UDP，已停止连接以避免误报保护状态。"); return }
             armConnectTimeout(token)
             transportReady = true
             if event["retainsProxy"] as? Bool == true { coreSupportsRetention = true }
@@ -560,7 +528,7 @@ import Combine
             statusNote = nil
             latency = event["latencyMs"] as? Int; lastHealthAt = Date(); advanceProgress(.applying)
             guard let http = event["httpPort"] as? Int, let socks = event["socksPort"] as? Int, let core else { fail("本地连接信息不完整。"); return }
-            httpPort = http; message = "连接验证通过，正在接入系统代理…"; log("加密连接已验证")
+            httpPort = http; message = "正在确认隧道状态…"; log("加密连接已验证")
             configureAgent(http: http, socks: socks, pid: core.process.processIdentifier, token: token)
         case "progress":
             if event["stage"] as? String == "server" { advanceProgress(.server) }
@@ -568,9 +536,12 @@ import Combine
             else if event["stage"] as? String == "applying" { advanceProgress(.applying) }
         case "speedProgress", "speedResult": receiveSpeedEvent(event)
         case "exitVerification": receiveExitVerification(event)
-        case "stats": upload = (event["uploadBytes"] as? NSNumber)?.int64Value ?? 0; download = (event["downloadBytes"] as? NSNumber)?.int64Value ?? 0
+        case "stats":
+            if let flows = event["flows"] as? [String: Any] { recordFlows(flows) }
+            upload = (event["uploadBytes"] as? NSNumber)?.int64Value ?? 0
+            download = (event["downloadBytes"] as? NSNumber)?.int64Value ?? 0
         case "health":
-            if event["ok"] as? Bool == true { latency = event["latencyMs"] as? Int; lastHealthAt = Date(); statusNote = nil; message = packetTunnelActive ? protectionNote : "浏览器与遵循系统代理的应用已接入" }
+            if event["ok"] as? Bool == true { latency = event["latencyMs"] as? Int; lastHealthAt = Date(); statusNote = nil; message = protectionNote }
             else { latency = nil; statusNote = "网络检查未响应，正在复查"; message = "连接响应异常，正在检查…"; log("健康检查暂未通过") }
         case "error":
             lastFailureRetryable = event["retryable"] as? Bool ?? true
@@ -586,17 +557,7 @@ import Combine
         finishProgress(); connectMs = connectionProgress.map { Int($0.elapsed(at: operationNow) * 1000) }
         state = .connected; connectedAt = Date(); backoff.reset(); statusNote = nil; retryUntil = nil
         networkPreflight = nil
-        message = packetTunnelActive ? protectionNote : "浏览器与遵循系统代理的应用已接入"; connectTimeout?.cancel()
-        proxyOwnershipTask?.cancel()
-        systemProxyActive = !usesPacketTunnel && httpPort.map(proxyInspector) == true
-        proxyOwnershipTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                guard !Task.isCancelled, let self, self.connected else { return }
-                let active = !self.usesPacketTunnel && self.httpPort.map(self.proxyInspector) == true
-                if self.systemProxyActive != active { self.systemProxyActive = active }
-            }
-        }
+        message = protectionNote; connectTimeout?.cancel()
         if verifyAfterSetup { verifyAfterSetup = false; verifyExit() }
     }
     private func makeAgent() -> JSONChild { JSONChild(executable: agentExecutable, arguments: []) }
@@ -605,8 +566,8 @@ import Combine
         child.onEvent = { [weak self] event in
             guard let self, self.session == token else { return }
             switch event["event"] as? String {
-            case "applied": self.proxyApplied = true; if !self.transportReady && self.coreSupportsRetention { self.proxyRetainedDuringRecovery = true }; self.finishReadyConnection(); self.log(self.packetTunnelActive ? self.protectionNote : "系统代理已接入")
-            case "error": self.fail(event["message"] as? String ?? "系统代理设置失败。")
+            case "applied": self.proxyApplied = true; if !self.transportReady && self.coreSupportsRetention { self.proxyRetainedDuringRecovery = true }; self.finishReadyConnection(); self.log(self.protectionNote)
+            case "error": self.fail(event["message"] as? String ?? "网络监测启动失败。")
             case "restored": if self.wantsConnection { self.scheduleReconnect() }
             default: break
             }
@@ -615,8 +576,8 @@ import Combine
             guard let self, self.session == token, self.wantsConnection, self.state == .connected else { return }
             self.statusNote = "网络接入已停止，正在恢复"; self.scheduleReconnect()
         }
-        do { try child.start(); try child.send(["action": usesPacketTunnel ? "monitor" : "enable", "httpPort": http, "socksPort": socks, "corePID": Int(pid)]) }
-        catch { fail("无法配置系统代理：" + error.localizedDescription) }
+        do { try child.start(); try child.send(["action": "monitor", "httpPort": http, "socksPort": socks, "corePID": Int(pid)]) }
+        catch { fail("无法启动网络监测：" + error.localizedDescription) }
     }
     private func clean() async -> Bool {
         if let pending = cleanupTask { return await pending.value }
@@ -627,7 +588,6 @@ import Combine
         return restored
     }
     private func performCleanup() async -> Bool {
-        proxyOwnershipTask?.cancel(); proxyOwnershipTask = nil; systemProxyActive = false
         clearExitVerification(); clearSpeedTest()
         if agent?.process.isRunning == false { agent = nil }
         // Keep the tunnel alive until the system proxy is restored.
@@ -721,8 +681,7 @@ import Combine
     func recover() {
         guard !connected, !busy else { return }
         if hasTunnelRecoveryRecord {
-            do { guard try preparePacketTunnel() else { needsTunnelApproval = true; return } }
-            catch { needsTunnelApproval = true; return }
+            guard prepareSystemTunnel() else { recoveryPending = true; return }
             state = .disconnecting
             Task {
                 do { _ = try await CoreRPC.call("recoverTunnel", [:]); state = .idle; recover() }
@@ -781,6 +740,6 @@ import Combine
         let code: String
         if checkingPreflight { code = "checking_network" }
         else { switch state { case .idle: code = "idle"; case .connecting: code = "connecting"; case .connected: code = "connected"; case .reconnecting: code = "reconnecting"; case .disconnecting: code = "disconnecting"; case .failed: code = "failed" } }
-        assistantStatus.updateConnection(.init(loaded: !loadingProfiles && !storageError, profileCount: profiles.count, state: code, routingMode: routingMode.rawValue, phase: connectionProgress?.phase.rawValue, connected: connected, busy: busy, storageLocked: storageError, exitVerified: connected && exitVerification != nil, exitCountry: connected ? safeCountry : nil, networkConflict: networkPreflight?.requiresAcknowledgement == true || (connected && !usesPacketTunnel && !systemProxyActive), errorCode: error, packetTunnelActive: packetTunnelActive, dnsProtected: connected && packetTunnelActive, udpProtected: connected && packetTunnelActive, systemProxyActive: connected && systemProxyActive, diagnosticStage: diagnosticStage, diagnosticPassed: diagnosticPassed))
+        assistantStatus.updateConnection(.init(loaded: !loadingProfiles && !storageError, profileCount: profiles.count, state: code, routingMode: Self.routingMode, phase: connectionProgress?.phase.rawValue, connected: connected, busy: busy, storageLocked: storageError, exitVerified: connected && exitVerification != nil, exitCountry: connected ? safeCountry : nil, networkConflict: networkPreflight?.requiresAcknowledgement == true, errorCode: error, packetTunnelActive: packetTunnelActive, dnsProtected: connected && packetTunnelActive, udpProtected: connected && packetTunnelActive, systemProxyActive: false, diagnosticStage: diagnosticStage, diagnosticPassed: diagnosticPassed, flowCounts: flowCounts))
     }
 }

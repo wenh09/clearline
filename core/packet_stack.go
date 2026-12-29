@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,7 +45,7 @@ type packetStack struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	connections sync.Map
-	slots       chan struct{}
+	flows       flowBudget
 	dnsSlots    chan struct{}
 	once        sync.Once
 	up, down    atomic.Int64
@@ -76,7 +77,7 @@ func (p *packetStack) deviceError() error {
 
 func newPacketStack(parent context.Context, device packetDevice, tunnel Tunnel, routing ...*packetRouting) (*packetStack, error) {
 	ctx, cancel := context.WithCancel(parent)
-	p := &packetStack{device: device, tunnel: tunnel, ctx: ctx, cancel: cancel, slots: make(chan struct{}, 1024), dnsSlots: make(chan struct{}, maxConcurrentDNSQueries)}
+	p := &packetStack{device: device, tunnel: tunnel, ctx: ctx, cancel: cancel, dnsSlots: make(chan struct{}, maxConcurrentDNSQueries)}
 	if len(routing) > 0 {
 		p.routing = routing[0]
 	}
@@ -90,15 +91,13 @@ func newPacketStack(parent context.Context, device packetDevice, tunnel Tunnel, 
 	p.stack.SetSpoofing(1, true)
 	p.stack.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}, {Destination: header.IPv6EmptySubnet, NIC: 1}})
 	tcpForwarder := tcp.NewForwarder(p.stack, 0, 512, func(r *tcp.ForwarderRequest) {
-		select {
-		case p.slots <- struct{}{}:
-		default:
+		id := r.ID()
+		if !p.flows.allow(id, false) {
 			r.Complete(true)
 			return
 		}
 		go func() {
-			defer func() { <-p.slots }()
-			id := r.ID()
+			defer p.flows.release(id, false)
 			var q waiter.Queue
 			ep, e := r.CreateEndpoint(&q)
 			if e != nil {
@@ -112,18 +111,19 @@ func newPacketStack(parent context.Context, device packetDevice, tunnel Tunnel, 
 	p.stack.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpForwarder.HandlePacket)
 	udpForwarder := udp.NewForwarder(p.stack, func(r *udp.ForwarderRequest) {
 		id := r.ID()
+		if !p.flows.allow(id, true) {
+			return
+		}
 		var q waiter.Queue
 		ep, e := r.CreateEndpoint(&q)
 		if e != nil {
+			p.flows.release(id, true)
 			return
 		}
-		select {
-		case p.slots <- struct{}{}:
-		default:
-			ep.Close()
-			return
-		}
-		go func() { defer func() { <-p.slots }(); p.forward(gonet.NewUDPConn(p.stack, &q, ep), id, "udp") }()
+		go func() {
+			defer p.flows.release(id, true)
+			p.forward(gonet.NewUDPConn(p.stack, &q, ep), id, "udp")
+		}()
 	})
 	p.stack.SetTransportProtocolHandler(udp.ProtocolNumber, func(id stack.TransportEndpointID, packet stack.PacketBufferPtr) bool {
 		// The pinned gVisor UDP forwarder takes a reference but exposes no
@@ -192,7 +192,11 @@ func (p *packetStack) forward(local net.Conn, id stack.TransportEndpointID, netw
 	address := net.JoinHostPort(id.LocalAddress.String(), strconv.Itoa(int(id.LocalPort)))
 	var remote net.Conn
 	var err error
-	if p.routing != nil {
+	var reader io.Reader = local
+	dst, parseErr := netip.ParseAddrPort(address)
+	if p.routing != nil && network == "tcp" && parseErr == nil && p.routing.inspectHTTPS(dst) {
+		remote, reader, err = p.routing.dialHTTPS(ctx, p.tunnel, local, dst)
+	} else if p.routing != nil {
 		remote, err = p.routing.dial(ctx, p.tunnel, network, address)
 	} else {
 		remote, err = p.tunnel.DialContext(ctx, network, address)
@@ -205,30 +209,12 @@ func (p *packetStack) forward(local net.Conn, id stack.TransportEndpointID, netw
 	defer p.connections.Delete(remote)
 	defer remote.Close()
 	if network == "udp" {
-		relayDatagrams(local, remote)
+		relayUDP(local, remote, func() bool {
+			return p.flows.reclaimOneShot(udpSender{id.RemoteAddress, id.RemotePort})
+		})
 		return
 	}
-	done := make(chan struct{}, 2)
-	copyStream := func(dst, src net.Conn) {
-		_, err := io.Copy(dst, src)
-		if err != nil {
-			dst.Close()
-			src.Close()
-		}
-		if c, ok := dst.(interface{ CloseWrite() error }); ok {
-			c.CloseWrite()
-		}
-		done <- struct{}{}
-	}
-	go copyStream(local, remote)
-	go copyStream(remote, local)
-	for i := 0; i < 2; i++ {
-		select {
-		case <-done:
-		case <-p.ctx.Done():
-			return
-		}
-	}
+	relayTCP(p.ctx.Done(), local, reader, remote, nil, nil)
 }
 func (p *packetStack) Close() {
 	p.once.Do(func() {

@@ -251,15 +251,6 @@ struct ExistingServer: Decodable, Equatable, Identifiable {
         else { error = "连接尚未保存，请确认配置有效后重试。" }
         writeStatus()
     }
-    func copyAssistantInstructions() {
-        let text = """
-        按照 https://github.com/wenh09/clearline 的 AGENTS.md 协助我使用 Clearline。优先沿用我自己的 DigitalOcean 已有服务器和套餐。
-        先查看客户端主窗口及 setup-status.json 的 connection 段；账号授权、已有连接、本机代理和出口验证是不同阶段。不要从 hasDeployment 或旧报价推断需要新建服务器。
-        登录、OAuth 和系统安全提示由我完成。使用应用的已有服务器读取/加密配对或配置导入，勿读取钥匙串令牌、私钥或记录连接密码。
-        检查其他代理对服务器入口的影响，保留可用联网方式；以实际出口验证确认成功。只有我另行选择新建并确认费用，才能创建收费资源。
-        """
-        writeClipboard(text)
-    }
     private func writeStatus() {
         let phase = closed ? "closed" : saved ? "saved" : intent == .importProfile ? "import" : accountLocked ? "account_locked" : authorizationPending ? "awaiting_authorization" : pairingCommand != nil ? "awaiting_pairing" : authorized ? "server_selection" : "account"
         status.updateCloud(.init(active: !closed, intent: intent.rawValue, authorized: ready ? authorized : nil, working: working, phase: phase, existingServerCount: servers.count, serverSelected: selectedServerID != nil, hasAppDeployment: hasDeployment, needsAttention: error != nil || (accountLocked && intent != .importProfile), quotedMonthlyUSD: intent == .create && !closed ? plan?.monthly : nil))

@@ -1,17 +1,20 @@
 import XCTest
 @testable import Clearline
 
-final class SessionCoreTests: XCTestCase {
-    func testPacketSessionsAlwaysUseThePinnedCore() {
-        let core = CoreRPC.coreURL
-        XCTAssertEqual(AppModel.sessionCore(core, packetTunnel: true), core)
-        let fixture = URL(fileURLWithPath: "/tmp/fixture-core")
-        XCTAssertEqual(AppModel.sessionCore(fixture, packetTunnel: false), fixture)
-        #if CLEARLINE_PROXY_TRIAL
-        XCTAssertEqual(AppModel.sessionCore(core, packetTunnel: false),
-                       core.deletingLastPathComponent().appendingPathComponent("clearline-proxy-core"))
-        #else
-        XCTAssertEqual(AppModel.sessionCore(core, packetTunnel: false), core)
-        #endif
+@MainActor final class SessionCoreTests: XCTestCase {
+    func testSessionReadsFreshExceptionsOnEveryConnection() async throws {
+        var rules = ["*.example.org"]
+        let model = AppModel(configurationLoader: { _ in [] }, monitorSystemEvents: false,
+                             assistantStatus: AssistantStatusStore(), readExceptions: { rules },
+                             tunnelRecoveryPending: { false })
+        let profile = Profile(name: "test", kind: "hysteria2", config: "fixture")
+        for current in [["*.example.org"], ["192.0.2.1", "example.org"], []] {
+            rules = current
+            let request = try model.sessionRequest(for: profile)
+            XCTAssertEqual(request["bypass"] as? [String], current)
+            XCTAssertEqual(request["routingMode"] as? String, "full")
+            XCTAssertEqual(request["packetTunnel"] as? Bool, true)
+            XCTAssertNil(request["proxyDomains"])
+        }
     }
 }

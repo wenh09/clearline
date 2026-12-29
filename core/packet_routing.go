@@ -100,12 +100,27 @@ func (c *fakeIPCache) address(host string, ipv6 bool) (netip.Addr, error) {
 		id = len(c.hosts)
 		c.ids[host] = id
 	}
+	return mappedAddress(id, ipv6), nil
+}
+
+// A client-provided TLS name must not allocate persistent mappings. Only a
+// successful lookup by the trusted resolver can allocate a new slot.
+func (c *fakeIPCache) existingAddress(host string, ipv6 bool) netip.Addr {
+	c.mu.Lock()
+	id := c.ids[host]
+	c.mu.Unlock()
+	if id == 0 {
+		return netip.Addr{}
+	}
+	return mappedAddress(id, ipv6)
+}
+func mappedAddress(id int, ipv6 bool) netip.Addr {
 	if ipv6 {
 		a := fakeIPv6.Addr().As16()
 		a[14], a[15] = byte(id>>8), byte(id)
-		return netip.AddrFrom16(a), nil
+		return netip.AddrFrom16(a)
 	}
-	return netip.AddrFrom4([4]byte{198, 19, byte(id >> 8), byte(id)}), nil
+	return netip.AddrFrom4([4]byte{198, 19, byte(id >> 8), byte(id)})
 }
 func (c *fakeIPCache) lookup(ip netip.Addr) (string, bool) {
 	if !fakeIPv4.Contains(ip) && !fakeIPv6.Contains(ip) {
@@ -128,10 +143,11 @@ func (c *fakeIPCache) lookup(ip netip.Addr) (string, bool) {
 }
 
 type packetRouting struct {
-	policy RoutingPolicy
-	direct Tunnel
-	names  *fakeIPCache
-	scoped bool
+	policy   RoutingPolicy
+	direct   Tunnel
+	names    *fakeIPCache
+	scoped   bool
+	original *originalDNS
 }
 
 func (r *packetRouting) dial(ctx context.Context, tunnel Tunnel, network, address string) (net.Conn, error) {
@@ -154,11 +170,23 @@ func (r *packetRouting) dial(ctx context.Context, tunnel Tunnel, network, addres
 			if name == "" {
 				return nil, errors.New("分流 DNS 缓存已变化，请重新解析域名")
 			}
+			if r.policy.Mode == "full" && r.policy.Route(name) == "direct" {
+				return r.directMapped(ctx, name, ip.Is6(), network, port)
+			}
 			if r.scoped && r.policy.Route(name) != "tunnel" {
 				return nil, errors.New("缓存域名已移出 AI 分流，请重新解析")
 			}
 			return tunnel.DialContext(ctx, network, net.JoinHostPort(name, port))
 		}
+	}
+	if r.policy.Mode == "full" {
+		if r.policy.Route(host) == "direct" {
+			if r.direct == nil {
+				return nil, errors.New("白名单直连不可用")
+			}
+			return r.direct.DialContext(ctx, network, address)
+		}
+		return tunnel.DialContext(ctx, network, address)
 	}
 	if r.policy.Mode == "all" {
 		return tunnel.DialContext(ctx, network, address)
@@ -183,6 +211,21 @@ func (r *packetRouting) dns(ctx context.Context, tunnel Tunnel, query []byte) ([
 	}
 	question := message.Questions[0]
 	ai := r.policy.Route(question.Name.String()) == "tunnel"
+	if r.policy.Mode == "full" {
+		if !ai {
+			return r.exceptionDNS(ctx, query, question)
+		}
+		reply, err := dnsThroughTunnel(ctx, tunnel, query)
+		if err == nil && r.original != nil {
+			if ch, ok := r.original.probes.Load(strings.ToLower(question.Name.String())); ok {
+				select {
+				case ch.(chan struct{}) <- struct{}{}:
+				default:
+				}
+			}
+		}
+		return reply, err
+	}
 	if r.scoped && !ai {
 		return nil, errors.New("DNS 查询不属于 AI 分流")
 	}

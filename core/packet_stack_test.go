@@ -124,14 +124,14 @@ func (d *channelDevice) Write(b []byte) (int, error) {
 }
 func (d *channelDevice) Close() error { d.once.Do(func() { close(d.done) }); return nil }
 
-func TestPacketStackForwardsIPv4IPv6TCPUDPAndSystemDNS(t *testing.T) {
+func startPacketFixture(t *testing.T, upstream Tunnel, routing ...*packetRouting) (*netstack.Net, *packetStack) {
+	t.Helper()
 	clientDevice, client, e := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("2001:db8::2")}, []netip.Addr{netip.MustParseAddr("198.18.0.2")}, 1280)
 	if e != nil {
 		t.Fatal(e)
 	}
 	device := &channelDevice{incoming: make(chan []byte, 128), outgoing: make(chan []byte, 128), done: make(chan struct{})}
-	upstream := &packetTestTunnel{}
-	server, e := newPacketStack(context.Background(), device, upstream)
+	server, e := newPacketStack(context.Background(), device, upstream, routing...)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -146,7 +146,9 @@ func TestPacketStackForwardsIPv4IPv6TCPUDPAndSystemDNS(t *testing.T) {
 			select {
 			case device.incoming <- b[:sizes[0]]:
 			case <-device.done:
-				return
+				// Keep draining WriteNotify until clientDevice.Close closes
+				// the channel. A pending FIN can otherwise block RemoveNIC.
+				continue
 			}
 		}
 	}()
@@ -161,6 +163,12 @@ func TestPacketStackForwardsIPv4IPv6TCPUDPAndSystemDNS(t *testing.T) {
 		}
 	}()
 	t.Cleanup(func() { server.Close(); clientDevice.Close() })
+	return client, server
+}
+
+func TestPacketStackForwardsIPv4IPv6TCPUDPAndSystemDNS(t *testing.T) {
+	upstream := &packetTestTunnel{}
+	client, _ := startPacketFixture(t, upstream)
 	for _, network := range []string{"tcp", "udp"} {
 		for _, target := range []string{"198.51.100.5:23456", "[2001:db8::5]:23456"} {
 			t.Run(network+target, func(t *testing.T) {

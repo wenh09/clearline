@@ -56,6 +56,7 @@ type packetSession struct {
 	restored chan struct{}
 }
 
+func (s *packetSession) flowCounts() flowStats { return s.stack.flows.snapshot() }
 func (s *packetSession) bytes() (int64, int64) { return s.stack.up.Load(), s.stack.down.Load() }
 func (s *packetSession) deviceError() error    { return s.stack.deviceError() }
 
@@ -102,7 +103,9 @@ func openPacketSession(ctx context.Context, t Tunnel, endpoint, action string, r
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
 	request := map[string]any{"action": action, "endpoint": endpoint}
-	if len(routing) != 0 && routing[0].scoped {
+	if len(routing) != 0 && routing[0].policy.Mode == "full" {
+		request["coexist"] = true
+	} else if len(routing) != 0 && routing[0].scoped {
 		request["domains"] = routing[0].policy.Domains
 	}
 	if e = json.NewEncoder(c).Encode(request); e != nil {

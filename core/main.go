@@ -97,6 +97,10 @@ func readControls(reader *bufio.Reader, commands chan<- ControlRequest, eof chan
 }
 
 func run(r Request, input *bufio.Reader) error {
+	// Old launchers must not silently activate a different routing policy.
+	if !r.PacketTunnel || r.RoutingMode != "full" {
+		return connectionError{message: "请使用本版本配套的轻连客户端和网络组件。"}
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return runSession(ctx, r, input, emit, defaultSessionOptions())

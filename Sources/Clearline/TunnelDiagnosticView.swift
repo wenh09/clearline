@@ -6,7 +6,7 @@ struct TunnelDiagnosticView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("检查 DNS / UDP 隧道").font(.title2.weight(.semibold))
-            Text("通过已保存的原服务器测试临时虚拟网卡。不修改系统 DNS、默认路由或当前代理设置。只有检测通过后才尝试全局模式。")
+            Text("通过已保存的原服务器测试临时虚拟网卡。不修改系统 DNS、默认路由或当前代理设置。检测不会自动连接。")
                 .fixedSize(horizontal: false, vertical: true)
             if model.diagnosticRunning { HStack { ProgressView().controlSize(.small); Text(model.diagnosticStageTitle) } }
             Text(model.diagnosticMessage).foregroundStyle(model.diagnosticPassed == false ? .orange : .secondary)

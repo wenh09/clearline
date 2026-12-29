@@ -4,4 +4,13 @@ set -eu
 if ! /bin/launchctl print system/org.clearline.tunnel >/dev/null 2>&1; then
     /bin/launchctl bootstrap system /Library/LaunchDaemons/org.clearline.tunnel.plist || /bin/launchctl print system/org.clearline.tunnel >/dev/null
 fi
+tries=0
+while [ ! -S /var/run/org.clearline.tunnel.sock ]; do
+    tries=$((tries+1))
+    if [ "$tries" -gt 10 ]; then
+        echo '隧道服务尚未就绪，请检查系统后台服务权限。' >&2
+        exit 1
+    fi
+    /bin/sleep 1
+done
 exit 0

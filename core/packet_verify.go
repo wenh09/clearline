@@ -338,7 +338,7 @@ func verifyUDPExit(ctx context.Context, dial dialConnection, target, expected st
 
 // No proxy environment or system HTTP proxy is used by the direct checks.
 // They prove the installed kernel routes, rather than just the inner tunnel.
-func verifyGlobalPacketPath(parent context.Context, t Tunnel) error {
+func verifyGlobalPacketPath(parent context.Context, t Tunnel, r *packetRouting) error {
 	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
 	defer cancel()
 	expected, err := verifyExitAt(ctx, t, ipv4TraceURL)
@@ -361,6 +361,9 @@ func verifyGlobalPacketPath(parent context.Context, t Tunnel) error {
 	}
 	if err = verifyUDPExit(ctx, direct.DialContext, target, expected.IP); err != nil {
 		return errors.New("全局验证：" + err.Error())
+	}
+	if r.policy.Mode == "full" {
+		return checkFullDNS(ctx, r)
 	}
 	if err = checkEffectiveDNS(ctx); err != nil {
 		return err

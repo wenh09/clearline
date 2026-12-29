@@ -120,24 +120,71 @@ func dialWorkerUDP(ctx context.Context, address, token, target string) (net.Conn
 }
 
 func relayDatagrams(a, b net.Conn) {
+	relayUDP(a, b, nil)
+}
+
+// Both forwarding stages measure inactivity across BOTH directions. A
+// separate timer avoids interrupting a partial length-prefixed pipe read.
+func relayUDP(a, b net.Conn, reclaim func() bool) {
 	defer a.Close()
 	defer b.Close()
 	done := make(chan struct{}, 2)
-	copyPackets := func(dst, src net.Conn) {
+	var mu sync.Mutex
+	last := time.Now()
+	var sent, received bool
+	var multiple bool
+	copyPackets := func(dst, src net.Conn, outbound bool) {
+		defer func() { done <- struct{}{} }()
 		buffer := make([]byte, 65535)
 		for {
-			src.SetReadDeadline(time.Now().Add(90 * time.Second))
 			n, err := src.Read(buffer)
 			if err != nil {
-				break
+				return
 			}
+			mu.Lock()
+			last = time.Now()
+			if outbound {
+				multiple = sent
+				sent = true
+			} else {
+				received = true
+			}
+			mu.Unlock()
 			if _, err = dst.Write(buffer[:n]); err != nil {
-				break
+				return
 			}
 		}
-		done <- struct{}{}
 	}
-	go copyPackets(a, b)
-	go copyPackets(b, a)
-	<-done
+	go copyPackets(a, b, false)
+	go copyPackets(b, a, true)
+	next := udpIdle
+	if reclaim != nil {
+		next = udpOneShotIdle
+	}
+	timer := time.NewTimer(next)
+	defer timer.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-timer.C:
+			mu.Lock()
+			idle := time.Since(last)
+			oneShot := reclaim != nil && sent && !received && !multiple
+			if idle >= udpIdle || (oneShot && idle >= udpOneShotIdle && reclaim()) {
+				mu.Unlock()
+				return
+			}
+			next = udpIdle - idle
+			if oneShot {
+				if idle < udpOneShotIdle {
+					next = udpOneShotIdle - idle
+				} else {
+					next = min(next, udpOneShotIdle)
+				}
+			}
+			mu.Unlock()
+			timer.Reset(next)
+		}
+	}
 }

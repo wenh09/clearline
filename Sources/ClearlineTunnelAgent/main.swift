@@ -99,7 +99,7 @@ while true {
             else if initial["domains"] != nil {
                 guard let domains = initial["domains"] as? [String] else { throw TunnelNetworkFailure("AI 分流域名无效") }
                 try network.installSplit(interface: String(cString: name), endpoint: endpoint, uid: uid, clientPID: pid, domains: domains)
-            } else { try network.install(interface: String(cString: name), endpoint: endpoint, uid: uid, clientPID: pid) }
+            } else { try network.install(interface: String(cString: name), endpoint: endpoint, uid: uid, clientPID: pid, coexist: initial["coexist"] as? Bool == true) }
             cl_timeout(socket, 0); event(socket, "applied")
             while let command = message(socket) { if command["action"] as? String == "disable" { break } }
             try network.restore(owner: uid); event(socket, "restored")

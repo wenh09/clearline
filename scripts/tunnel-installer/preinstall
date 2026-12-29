@@ -11,6 +11,17 @@ if [ -e "$state_file" ]; then
 fi
 done
 /bin/launchctl bootout system/org.clearline.tunnel >/dev/null 2>&1 || true
+# bootout can return before launchd actually removes the old service.
+# Otherwise postinstall sees the retiring job and skips the new bootstrap.
+tries=0
+while /bin/launchctl print system/org.clearline.tunnel >/dev/null 2>&1; do
+    tries=$((tries+1))
+    if [ "$tries" -gt 20 ]; then
+        echo '旧隧道服务仍在退出，请稍后重试。' >&2
+        exit 1
+    fi
+    /bin/sleep 1
+done
 if [ -S /var/run/org.clearline.tunnel.sock ] && [ "$(/usr/bin/stat -f %u /var/run/org.clearline.tunnel.sock)" -eq 0 ]; then
     rm -f /var/run/org.clearline.tunnel.sock
 fi

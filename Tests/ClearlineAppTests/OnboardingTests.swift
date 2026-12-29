@@ -88,7 +88,7 @@ import SwiftUI
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("status.json")
         defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
         let status = AssistantStatusStore(file: file)
-        status.updateConnection(.init(loaded: true, profileCount: 1, state: "connected", routingMode: "ai", phase: "applying", connected: true, busy: false, storageLocked: false, exitVerified: true, exitCountry: "US", networkConflict: false, errorCode: nil))
+        status.updateConnection(.init(loaded: true, profileCount: 1, state: "connected", routingMode: "full", phase: "applying", connected: true, busy: false, storageLocked: false, exitVerified: true, exitCountry: "US", networkConflict: false, errorCode: nil))
         status.updateCloud(.init(active: false, intent: "create", authorized: true, working: false, phase: "server_selection", existingServerCount: 1, serverSelected: false, hasAppDeployment: false, needsAttention: true, quotedMonthlyUSD: 7))
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
         XCTAssertEqual(json["schemaVersion"] as? Int, 2)

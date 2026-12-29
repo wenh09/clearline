@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 import ClearlineKit
 
 @MainActor
-private final class ClearlineAppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
+final class ClearlineAppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     static let mainWindowID = "main"
     var openWindow: OpenWindowAction?
 
@@ -47,7 +47,7 @@ private final class ClearlineAppDelegate: NSObject, NSApplicationDelegate, Obser
     }
     var body: some Scene {
         Window("轻连", id: ClearlineAppDelegate.mainWindowID) {
-            MainView().environmentObject(model).frame(width: 360, height: 660)
+            MainView().environmentObject(model).frame(width: 360, height: 570)
         }
         .windowResizability(.contentSize)
         .windowStyle(.hiddenTitleBar)
@@ -58,10 +58,8 @@ private final class ClearlineAppDelegate: NSObject, NSApplicationDelegate, Obser
                 Button("导出配置…") { model.openTransfer(importing: false) }
                     .disabled(model.profiles.isEmpty || model.busy || model.storageError)
             }
-            CommandMenu("代理范围") {
-                RoutingModeMenu().environmentObject(model)
-            }
             CommandMenu("工具") {
+                Button("直连域名…") { DirectDomainEditor.show() }.disabled(model.busy)
                 Button("连接设置…") { model.showCloudSetup = true }.disabled(model.busy || model.loadingProfiles)
                 Button("检查 DNS / UDP 隧道…") { model.showTunnelDiagnostic = true }.disabled(model.busy || model.loadingProfiles || model.packetTunnelActive)
                 Button("恢复网络") { model.recover() }.disabled(model.connected || model.busy)
@@ -85,28 +83,14 @@ private struct MenuContents: View {
     @Environment(\.openWindow) var openWindow
 
     var body: some View {
-        Text(model.statusTitle + " · " + model.routingMode.title)
+        Text(model.statusTitle)
         Button(model.connected || model.busy ? "断开连接" : model.primaryActionTitle) { model.performPrimaryAction() }
             .disabled(model.loadingProfiles || model.state == .disconnecting)
         Divider()
-        Menu("代理范围") { RoutingModeMenu().environmentObject(model) }
+        Button("直连域名…") { DirectDomainEditor.show() }.disabled(model.busy)
         Button("打开轻连") { ClearlineAppDelegate.showMainWindow(using: openWindow) }
         Divider()
         Button("退出轻连") { model.quit() }
-    }
-}
-
-private struct RoutingModeMenu: View {
-    @EnvironmentObject var model: AppModel
-    var body: some View {
-        ForEach(AppModel.RoutingMode.allCases) { mode in
-            Toggle(mode.title, isOn: Binding(
-                get: { model.routingMode == mode },
-                set: { if $0 { model.setRoutingMode(mode) } }
-            )).disabled(model.busy || model.loadingProfiles)
-        }
-        Divider()
-        Button("直连域名…") { DirectDomainEditor.show() }.disabled(model.busy)
     }
 }
 
@@ -158,11 +142,6 @@ struct MainView: View {
             }
             ConnectionFeedbackView().environmentObject(model)
                 .padding(.top, 8)
-            RoutingModeControl().environmentObject(model)
-                .padding(.top, 10)
-            if let note = model.proxyOwnershipNote {
-                Text(note).font(.system(size: 11)).foregroundStyle(.orange).multilineTextAlignment(.center).padding(.horizontal, 20)
-            }
             if model.connected {
                 Text(model.protectionNote)
                     .font(.system(size: 11)).foregroundStyle(model.packetTunnelActive ? accent : .secondary).padding(.top, 5)
@@ -189,15 +168,15 @@ struct MainView: View {
         .sheet(isPresented: $model.needsTunnelApproval) {
             VStack(alignment: .leading, spacing: 16) {
                 Text("安装系统隧道组件").font(.title2.weight(.semibold))
-                Text("AI 分流需要虚拟网卡处理指定域名的 DNS 与连接。请打开网络组件安装包，在 macOS 安装器中确认管理员权限，再返回轻连。更新组件前请先断开轻连。")
+                Text("轻连需要配套的网络组件。请在 macOS 安装器中完成管理员认证，然后回到这里。")
                     .fixedSize(horizontal: false, vertical: true)
-                Text("断开时会移除 AI 分流的 DNS 和路由。普通网站继续使用系统网络。")
+                Text("断开时会恢复原来的 DNS 和路由。")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 HStack {
-                    Button("稍后") { model.needsTunnelApproval = false }
+                    Button("稍后") { model.cancelTunnelInstallation() }
                     Spacer()
                     Button("打开安装器") { TunnelService.openInstaller() }
-                    Button("安装完成，继续连接") { model.finishTunnelInstallation() }
+                    Button("安装完成，继续") { model.finishTunnelInstallation() }
                 }
             }.padding(24).frame(width: 460)
         }
@@ -211,37 +190,6 @@ struct MainView: View {
                 model.showImport = true
             }
         }
-    }
-}
-
-private struct RoutingModeControl: View {
-    @EnvironmentObject var model: AppModel
-    private let accent = Color(red: 0.09, green: 0.55, blue: 0.47)
-    var body: some View {
-        HStack(spacing: 4) {
-            ForEach(AppModel.RoutingMode.allCases) { mode in
-                Button { model.setRoutingMode(mode) } label: {
-                    Text(mode.title).font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(model.routingMode == mode ? accent : .secondary)
-                        .frame(maxWidth: .infinity, minHeight: 40)
-                        .background {
-                            if model.routingMode == mode {
-                                RoundedRectangle(cornerRadius: 8)
-                                    .fill(Color(NSColor.controlBackgroundColor))
-                                    .shadow(color: .black.opacity(0.04), radius: 2, y: 1)
-                            }
-                        }
-                        .contentShape(RoundedRectangle(cornerRadius: 8))
-                }.buttonStyle(InteractiveStyle(surface: .segment))
-                    .accessibilityLabel(mode.title)
-                    .accessibilityValue(model.routingMode == mode ? "已选择" : "未选择")
-                    .help(mode.help)
-                    .disabled(model.busy || model.loadingProfiles || model.diagnosticRunning)
-            }
-        }.padding(4)
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.045)))
-            .frame(width: 252)
-            .accessibilityElement(children: .contain).accessibilityLabel("代理范围")
     }
 }
 
@@ -305,7 +253,7 @@ private struct NetworkActionsView: View {
                     Text(model.isCancellingSpeed ? "停止中…" : model.isSpeedTesting ? "停止测速" : "网络测速")
                 }.frame(maxWidth: .infinity, minHeight: 40).contentShape(Rectangle())
             }.disabled(model.busy || model.isVerifyingExit || model.isCancellingSpeed)
-                .help("匿名检测 Claude 和普通网络响应，并下载最多 5 MB 样本；可随时停止。")
+                .help("检测网络响应并下载最多 5 MB 样本，可随时停止。")
         }.font(.system(size: 12, weight: .medium)).foregroundStyle(accent)
             .buttonStyle(InteractiveStyle()).frame(width: 280)
     }
@@ -346,10 +294,8 @@ private struct SpeedResultsView: View {
     }
     var body: some View {
         VStack(spacing: 4) {
-            siteRow("Claude 网站", sample: model.speedReport?.claude, fallbackRoute: "tunnel")
-                .help("匿名 HEAD 请求 Claude 网站，显示到首字节的响应时间。403 表示验证页或受限，不代表登录后的可用性。")
-            siteRow("普通网络", sample: model.speedReport?.ordinary, fallbackRoute: model.connected && model.routingMode != .ai ? "tunnel" : "direct")
-                .help("主数字为 3 次首次访问的响应中位数；连续访问时间来自实际复用连接。按当前范围走代理或直连。")
+            siteRow("网络响应", sample: model.speedReport?.ordinary, fallbackRoute: model.connected ? "tunnel" : "direct")
+                .help("主数字为 3 次首次访问的响应中位数；连续访问时间来自实际复用连接。")
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("下载采样").font(.system(size: 11, weight: .medium))
@@ -381,7 +327,7 @@ private struct SpeedResultsView: View {
         if let sample = model.speedReport?.download {
             return routeTitle(sample.route) + " · " + (sample.ok ? String(format: "5 MB · %.1f s · 含建连", Double(sample.durationMs)/1000) : sample.message)
         }
-        return "最多 5 MB · " + (model.connected && model.routingMode != .ai ? "代理" : "直连")
+        return "最多 5 MB · " + (model.connected ? "代理" : "直连")
     }
 }
 
