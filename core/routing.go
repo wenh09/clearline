@@ -15,6 +15,7 @@ var domainFiles embed.FS
 type RoutingPolicy struct {
 	Mode            string
 	Domains, Bypass []string
+	exceptions      *systemExceptions
 }
 
 func normalizeDomains(values []string) ([]string, error) {
@@ -46,6 +47,14 @@ func NewRoutingPolicy(mode string, domains, bypass []string) (RoutingPolicy, err
 		mode = "ai"
 	}
 	p := RoutingPolicy{Mode: mode}
+	if mode == "full" {
+		rules, err := parseExceptions(bypass)
+		if err != nil {
+			return p, err
+		}
+		p.exceptions = rules
+		return p, nil
+	}
 	if mode != "ai" && mode != "claude" && mode != "smart" && mode != "all" {
 		return p, errors.New("未知分流模式")
 	}
@@ -76,6 +85,12 @@ func matchesDomain(host string, domains []string) bool {
 }
 func (p RoutingPolicy) Route(host string) string {
 	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if p.Mode == "full" {
+		if p.exceptions != nil && p.exceptions.match(host) {
+			return "direct"
+		}
+		return "tunnel"
+	}
 	if p.Mode == "all" {
 		return "tunnel"
 	}

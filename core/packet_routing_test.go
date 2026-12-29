@@ -292,6 +292,27 @@ func TestAllDNSAndPreviouslyCachedAIAddressesUseTunnel(t *testing.T) {
 }
 func TestSplitPacketStackDNSAndBothFamiliesTCPUDP(t *testing.T) {
 	r, remote, direct := splitFixture(t)
+	exerciseStack(t, r, remote, "ai.example")
+	if len(direct.calls) != 0 {
+		t.Fatal("AI packets used physical fallback")
+	}
+}
+
+func TestFullPacketStackBothRoutes(t *testing.T) {
+	r, remote, direct, local := fullFixture(t)
+	exerciseStack(t, r, remote, "remote.example")
+	if len(direct.calls) != 0 || len(local.calls) != 0 {
+		t.Fatal("public traffic went direct")
+	}
+	before := len(remote.calls)
+	exerciseStack(t, r, remote, "site.corp.example")
+	if len(remote.calls) != before || len(direct.calls) != 4 || len(local.calls) != 2 {
+		t.Fatal("wrong path for exception", remote.calls, direct.calls, local.calls)
+	}
+}
+
+func exerciseStack(t *testing.T, r *packetRouting, remote *packetTestTunnel, name string) {
+	t.Helper()
 	clientDevice, client, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("2001:db8::2")}, []netip.Addr{netip.MustParseAddr("198.18.0.2")}, 1280)
 	if err != nil {
 		t.Fatal(err)
@@ -328,7 +349,7 @@ func TestSplitPacketStackDNSAndBothFamiliesTCPUDP(t *testing.T) {
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	ips, err := client.LookupContextHost(ctx, "ai.example")
+	ips, err := client.LookupContextHost(ctx, name)
 	if err != nil || len(ips) != 2 {
 		t.Fatal("split DNS through virtual stack", err)
 	}
@@ -351,9 +372,6 @@ func TestSplitPacketStackDNSAndBothFamiliesTCPUDP(t *testing.T) {
 				t.Fatal("split packet data", err)
 			}
 		}
-	}
-	if len(direct.calls) != 0 {
-		t.Fatal("AI packets used physical fallback")
 	}
 }
 

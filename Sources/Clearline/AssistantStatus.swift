@@ -24,6 +24,7 @@ import Foundation
         var systemProxyActive = false
         var diagnosticStage: String?
         var diagnosticPassed: Bool?
+        var lastFullSwitch: String? = nil
     }
     struct Cloud: Codable, Equatable {
         var active: Bool

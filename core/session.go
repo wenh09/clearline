@@ -73,11 +73,17 @@ func runSession(parent context.Context, r Request, input *bufio.Reader, output f
 				return e
 			}
 			routing.direct, physical = direct, direct
+			if policy.Mode == "full" {
+				routing.original, e = captureOriginalDNS(parent)
+				if e != nil {
+					return e
+				}
+			}
 		}
 	}
 	ctx, cancel := context.WithCancel(parent)
 	retained := newRetainedTunnel()
-	if physical != nil {
+	if physical != nil && policy.Mode != "full" {
 		physical.useTunnelDNS(retained)
 	}
 	var direct Tunnel
@@ -287,8 +293,8 @@ func runSession(parent context.Context, r Request, input *bufio.Reader, output f
 						return connectionError{message: e.Error()}
 					}
 					packetFailure = packets.done
-					if policy.Mode == "all" {
-						e = verifyGlobalPacketPath(ctx, retained)
+					if policy.Mode == "all" || policy.Mode == "full" {
+						e = verifyGlobalPacketPath(ctx, retained, routing)
 					} else {
 						e = verifySplitPacketPath(ctx, retained, policy)
 					}

@@ -1,3 +1,4 @@
+import ClearlineKit
 import XCTest
 import Network
 import AppKit
@@ -50,7 +51,7 @@ import Darwin
             import sys,json,pathlib,os
             folder=pathlib.Path(\(String(reflecting: folder.path)))
             initial=json.loads(sys.stdin.readline())
-            (folder/'initial-routing').write_text(json.dumps({'mode':initial['routingMode'],'domains':initial['proxyDomains'],'packetTunnel':initial.get('packetTunnel',False)}))
+            (folder/'initial-routing').write_text(json.dumps({'mode':initial['routingMode'],'domains':initial['proxyDomains'],'bypassCount':len(initial.get('bypass',[])),'packetTunnel':initial.get('packetTunnel',False)}))
             counter=folder/'count'
             counter.write_text(str((int(counter.read_text()) if counter.exists() else 0)+1))
             def emit(event): print(json.dumps(event),flush=True)
@@ -146,6 +147,22 @@ import Darwin
         XCTAssertEqual(count(folder), 1)
         await stop(model, folder)
     }
+    func testFullSwitchFailureReconnectsOrdinaryProxy() async throws {
+        let (model, folder) = try fixture(failures: 0, retained: true)
+        await loaded(model); model.setRoutingMode(.all); model.connect()
+        await until { model.connected }
+        let file = folder.appendingPathComponent("core")
+        let source = try String(contentsOf: file)
+            .replacingOccurrences(of: "emit({'event':'ready'", with: "if initial['routingMode']=='full': emit({'event':'error','retryable':False,'message':'DNS fixture'});sys.exit(1)\nemit({'event':'ready'")
+        try source.write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+        model.setRoutingMode(.full)
+        await until { model.connected && model.routingMode == .all && count(folder) == 3 }
+        XCTAssertTrue(model.systemProxyActive)
+        XCTAssertFalse(model.packetTunnelActive)
+        XCTAssertTrue(model.actionMessage?.contains("DNS fixture") == true)
+        await stop(model, folder)
+    }
     func testMissingPacketProtectionFailsWithoutChangingProxyMode() async throws {
         let (model, folder) = try fixture(failures: 0)
         let file = folder.appendingPathComponent("core")
@@ -226,22 +243,26 @@ import Darwin
     private func recordedCommands(_ folder: URL) -> [[String: Any]] {
         ((try? String(contentsOf: folder.appendingPathComponent("commands"), encoding: .utf8)) ?? "").split(separator: "\n").compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
     }
-    func testOnlyTwoModesAndOldGlobalKeepsAIProtection() {
+    func testFullTunnelAndLegacyModeRestoration() {
         XCTAssertEqual(AppModel.RoutingMode.restoring(nil), .ai)
         XCTAssertEqual(AppModel.RoutingMode.restoring("claude"), .ai)
         XCTAssertEqual(AppModel.RoutingMode.restoring("ai"), .ai)
         XCTAssertEqual(AppModel.RoutingMode.restoring("all"), .all)
         XCTAssertEqual(AppModel.RoutingMode.restoring("global"), .ai)
-        XCTAssertEqual(AppModel.RoutingMode.allCases.map(\.title), ["AI 分流", "普通代理"])
+        XCTAssertEqual(AppModel.RoutingMode.allCases.map(\.title), ["全局代理", "普通代理", "AI 分流"])
     }
     func testAIUsesProtectedTunnelAndOrdinaryUsesSystemProxy() async throws {
         for mode in AppModel.RoutingMode.allCases {
             let (model, folder) = try fixture(failures: 0, retained: true)
             await loaded(model); model.setRoutingMode(mode); model.connect(); await until { model.connected }
-            XCTAssertEqual(model.packetTunnelActive, mode == .ai)
+            XCTAssertEqual(model.packetTunnelActive, mode != .all)
             XCTAssertEqual(model.systemProxyActive, mode == .all)
             let record = try JSONSerialization.jsonObject(with: Data(contentsOf: folder.appendingPathComponent("initial-routing"))) as! [String: Any]
-            XCTAssertEqual(record["mode"] as? String, mode.coreMode); XCTAssertEqual(record["packetTunnel"] as? Bool, mode == .ai)
+            if mode == .full {
+                XCTAssertEqual(record["domains"] as? [String], [])
+                XCTAssertEqual(record["bypassCount"] as? Int, try ProxySnapshot.currentExceptions().count)
+            }
+            XCTAssertEqual(record["mode"] as? String, mode.coreMode); XCTAssertEqual(record["packetTunnel"] as? Bool, mode != .all)
             await stop(model, folder)
         }
     }

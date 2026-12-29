@@ -189,9 +189,9 @@ struct MainView: View {
         .sheet(isPresented: $model.needsTunnelApproval) {
             VStack(alignment: .leading, spacing: 16) {
                 Text("安装系统隧道组件").font(.title2.weight(.semibold))
-                Text("AI 分流需要虚拟网卡处理指定域名的 DNS 与连接。请打开网络组件安装包，在 macOS 安装器中确认管理员权限，再返回轻连。更新组件前请先断开轻连。")
+                Text("全局代理和 AI 分流需要虚拟网卡。请打开网络组件安装包，在 macOS 安装器中确认管理员权限，再返回轻连。更新组件前请先断开轻连。")
                     .fixedSize(horizontal: false, vertical: true)
-                Text("断开时会移除 AI 分流的 DNS 和路由。普通网站继续使用系统网络。")
+                Text("断开时会恢复原来的 DNS 和路由。")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("稍后") { model.needsTunnelApproval = false }
@@ -240,7 +240,7 @@ private struct RoutingModeControl: View {
             }
         }.padding(4)
             .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.045)))
-            .frame(width: 252)
+            .frame(width: 290)
             .accessibilityElement(children: .contain).accessibilityLabel("代理范围")
     }
 }

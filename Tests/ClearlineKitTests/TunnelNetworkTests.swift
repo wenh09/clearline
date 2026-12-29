@@ -41,6 +41,30 @@ final class TunnelNetworkTests: XCTestCase {
         }
     }
     private func journal() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent("Clearline-network-test-" + UUID().uuidString) }
+    func testFullTunnelKeepsOriginalDNSAndRemovesOnlyItsTemporaryResolver() throws {
+        let path = journal(); defer { try? FileManager.default.removeItem(at: path) }
+        let fake = FakeNetwork()
+        let original = fake.dns
+        let manager = TunnelNetwork(journalURL: path, command: fake.command)
+        var registered: [String] = []
+        var current = true
+        manager.configureSplitDNS = { domains in
+            registered = domains
+            return ({ current }, { registered = [] })
+        }
+        try manager.install(interface: "utun42", endpoint: "198.51.100.1", uid: 501, coexist: true)
+        XCTAssertEqual(registered, [""])
+        XCTAssertEqual(fake.dns, original)
+        XCTAssertEqual(fake.routes["0.0.0.0/1"]?.0, "utun42")
+        XCTAssertEqual(fake.routes["8000::/1"]?.0, "utun42")
+        try manager.refresh()
+        current = false
+        XCTAssertThrowsError(try manager.refresh())
+        try manager.restore()
+        XCTAssertTrue(registered.isEmpty)
+        XCTAssertTrue(fake.routes.isEmpty)
+        XCTAssertFalse(fake.mutations.contains { $0.contains("-setdnsservers") })
+    }
     func testAISplitOnlyInstallsSyntheticRoutesAndSupplementalDNS() throws {
         let path = journal(); defer { try? FileManager.default.removeItem(at: path) }
         let fake = FakeNetwork()

@@ -109,14 +109,18 @@ public final class TunnelNetwork {
     private func flush() { _ = try? run(["/usr/bin/dscacheutil", "-flushcache"]); _ = try? run(["/usr/bin/killall", "-HUP", "mDNSResponder"]) }
     private static func addSplitDNS(_ domains: [String]) throws -> SplitDNS {
         let key = "State:/Network/Service/\(UUID().uuidString)/DNS" as CFString
-        let config: [String: Any] = [
+        var config: [String: Any] = [
             kSCPropNetDNSServerAddresses as String: [dnsAddress],
             kSCPropNetDNSSupplementalMatchDomains as String: domains,
             "SupplementalMatchDomainsNoSearch": 1
         ]
+        if domains == [""] {
+            config[kSCPropNetDNSSearchOrder as String] = 1
+            config[kSCPropNetDNSSupplementalMatchOrders as String] = [1]
+        }
         guard let store = SCDynamicStoreCreate(nil, "Clearline split DNS" as CFString, nil, nil),
               SCDynamicStoreAddTemporaryValue(store, key, config as CFDictionary) else {
-            throw TunnelNetworkFailure("无法配置 AI 域名 DNS")
+            throw TunnelNetworkFailure("无法注册临时 DNS")
         }
         return ({
             guard let value = SCDynamicStoreCopyValue(store, key) else { return false }
@@ -186,14 +190,16 @@ public final class TunnelNetwork {
             }
         }
     }
-    public func install(interface: String, endpoint: String, uid: UInt32, clientPID: Int32? = nil) throws {
+    public func install(interface: String, endpoint: String, uid: UInt32, clientPID: Int32? = nil, coexist: Bool = false) throws {
         lock.lock(); defer { lock.unlock() }
         guard interface.range(of: "^utun[0-9]+$", options: .regularExpression) != nil, Self.validIPv4(endpoint) else { throw TunnelNetworkFailure("系统隧道参数无效") }
         guard !FileManager.default.fileExists(atPath: journalURL.path) else { throw TunnelNetworkFailure("请先恢复上一次系统隧道的网络设置") }
         let physical = try physicalRoute()
         let entryGateway = physical.gateway
         var journal = Journal(uid: uid, interface: interface, endpoint: endpoint, clientPID: clientPID, gateways: [entryGateway], directInterface: physical.interface, directRoutes: [])
-        for service in try services() { journal.dns.append(.init(service: service, before: try dns(service))) }
+        if !coexist {
+            for service in try services() { journal.dns.append(.init(service: service, before: try dns(service))) }
+        }
         try store(journal) // Durable intent before the first mutation.
         do {
             let before = fields(try run(["/sbin/route", "-n", "get", endpoint]))
@@ -226,6 +232,8 @@ public final class TunnelNetwork {
             }
             try verifyEntry(endpoint)
             try verifyDirect(journal, gateway: entryGateway)
+            // Session-owned resolver. Don't overwrite the settings managed by a VPN.
+            if coexist { splitDNS = try configureSplitDNS([""]) }
             for snapshot in journal.dns { _ = try run(["/usr/sbin/networksetup", "-setdnsservers", snapshot.service, Self.dnsAddress]) }
             flush()
         } catch { try? restore(); throw error }
@@ -234,9 +242,8 @@ public final class TunnelNetwork {
         lock.lock(); defer { lock.unlock() }
         guard var journal = active else { return }
         if let splitDNS {
-            guard splitDNS.isCurrent() else { throw TunnelNetworkFailure("AI 域名 DNS 已失效，请重新连接") }
-            try verifyEntry(journal.endpoint)
-            return
+            guard splitDNS.isCurrent() else { throw TunnelNetworkFailure("临时 DNS 已失效，请重新连接") }
+            if journal.directInterface == nil { try verifyEntry(journal.endpoint); return }
         }
         for snapshot in journal.dns {
             guard try dns(snapshot.service) == [Self.dnsAddress] else { throw TunnelNetworkFailure("DNS 设置已被其他软件修改，请重新连接") }

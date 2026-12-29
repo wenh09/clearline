@@ -12,6 +12,12 @@ public enum NetworkFailure: LocalizedError {
 }
 
 public enum ProxySnapshot {
+    public static func currentExceptions() throws -> [String] {
+        guard let settings = SCDynamicStoreCopyProxies(nil) as? [String: Any] else {
+            throw NetworkFailure.preferences("无法读取当前网络的直连白名单。")
+        }
+        return settings["ExceptionsList"] as? [String] ?? []
+    }
     public static func ownsSystemProxy(httpPort: Int) -> Bool { owns(SCDynamicStoreCopyProxies(nil) as? [String: Any] ?? [:], httpPort: httpPort) }
     public static func owns(_ settings: [String: Any], httpPort: Int) -> Bool {
         ["HTTP", "HTTPS"].allSatisfy { prefix in
