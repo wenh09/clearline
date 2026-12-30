@@ -109,7 +109,7 @@ struct MainView: View {
         Dashboard()
         .padding(.top, -20)
         .onAppear { appDelegate.openWindow = openWindow }
-        .sheet(isPresented: $model.showUpdates) { UpdateSheet().environmentObject(model) }
+        .sheet(isPresented: $model.showUpdates, onDismiss: model.updateSheetDidDismiss) { UpdateSheet().environmentObject(model) }
         .sheet(isPresented: $model.showImport) { ImportView().environmentObject(model) }
         .sheet(isPresented: $model.showTransfer) { TransferView(importing: model.transferImport).environmentObject(model) }
         .sheet(isPresented: $model.showCloudSetup, onDismiss: {

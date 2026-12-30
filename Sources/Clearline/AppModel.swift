@@ -235,6 +235,13 @@ import Combine
     }
     @Published var activity: [String] = []
     @Published var showUpdates = false
+    private var quitAfterUpdateDismissal = false
+
+    func updateSheetDidDismiss() {
+        guard quitAfterUpdateDismissal else { return }
+        quitAfterUpdateDismissal = false
+        DispatchQueue.main.async { NSApp.terminate(nil) }
+    }
     var canCheckUpdates: Bool {
         !showUpdates && !busy && !diagnosticRunning && !showTransfer && !showImport &&
         !showCloudSetup && !showNetworkCheck && !showTunnelDiagnostic && !needsTunnelApproval
@@ -764,26 +771,26 @@ import Combine
     }
 
     func installUpdate(_ update: ReleaseUpdate, file: URL,
-                       arm: (UpdateHandoff) throws -> () -> Void = UpdateRelaunch.arm,
-                       open: @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) },
-                       terminate: @MainActor () -> Void = { NSApp.terminate(nil) }) async throws {
+                       arm: (UpdateHandoff, URL, String) throws -> () -> Void = UpdateRelaunch.arm) async throws {
         // Fail before touching the live connection if the cache was changed or evicted.
         try await ReleaseClient.recheck(update, file: file)
         guard !busy, !diagnosticRunning else { throw UpdateError.busy }
         let ticket = UpdateHandoff(target: update.build, reconnect: connected, profileID: displayedProfile?.id)
         let cancel: () -> Void
-        do { cancel = try arm(ticket) } catch { throw UpdateError.relaunch }
+        do { cancel = try arm(ticket, file, update.sha256) } catch { throw UpdateError.relaunch }
         guard await prepareToQuit() else { cancel(); throw UpdateError.restore }
         do {
             try await ReleaseClient.recheck(update, file: file)
-            guard open(file) else { throw UpdateError.installer }
         } catch {
             cancel()
             state = .idle
             if ticket.reconnect { pendingResume = ticket; resumeAfterUpdateIfNeeded() }
             throw error
         }
-        terminate()
+        // A modal update sheet can veto app termination. Let SwiftUI remove
+        // it first. The agent will open Installer only after this PID is gone.
+        quitAfterUpdateDismissal = true
+        showUpdates = false
     }
 
     private func prepareToQuit() async -> Bool {

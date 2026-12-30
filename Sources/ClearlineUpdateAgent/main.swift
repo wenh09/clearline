@@ -35,7 +35,11 @@ func installed(_ ticket: UpdateHandoff) -> Bool {
     return check.terminationStatus == 0
 }
 
-guard getuid() != 0, let ticket = UpdateHandoff.read(), ticket.valid() else { exit(1) }
+let args = CommandLine.arguments
+guard getuid() != 0, let ticket = UpdateHandoff.read(), ticket.valid(),
+      args.count == 4, args[1] == ticket.id.uuidString else { exit(1) }
+let package = URL(fileURLWithPath: args[2])
+var installerOpened = false
 let workspace = NSWorkspace.shared
 var sawInstaller = false
 var closedAt: Date?
@@ -44,6 +48,20 @@ let timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
     guard UpdateHandoff.read()?.id == ticket.id else { exit(0) }
     guard ticket.valid() else { ticket.revoke(); exit(0) }
     if opening { return }
+    let oldAlive = kill(ticket.previousPID, 0) == 0
+    let clients = NSRunningApplication.runningApplications(withBundleIdentifier: "org.clearline.client")
+    let anotherClient = clients.contains { $0.processIdentifier != ticket.previousPID && !$0.isTerminated }
+    switch ticket.step(previousRunning: oldAlive, clientRunning: anotherClient, installerOpened: installerOpened) {
+    case .wait: return
+    case .cancel: ticket.revoke(); exit(0)
+    case .openInstaller:
+        guard UpdateHandoff.verifiedInstaller(package, digest: args[3]),
+              UpdateHandoff.read()?.id == ticket.id else { ticket.revoke(); exit(1) }
+        installerOpened = true
+        guard workspace.open(package) else { ticket.revoke(); exit(1) }
+        return
+    case .checkReceipts: break
+    }
     if !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.installer").isEmpty {
         sawInstaller = true
         closedAt = nil
@@ -51,9 +69,6 @@ let timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
         if closedAt == nil { closedAt = Date() }
         if let closedAt, Date().timeIntervalSince(closedAt) > 10 { ticket.revoke(); exit(0) }
     }
-    if kill(ticket.previousPID, 0) == 0 { return }
-    guard NSRunningApplication.runningApplications(withBundleIdentifier: "org.clearline.client").isEmpty
-    else { ticket.revoke(); exit(0) }
     guard installed(ticket), UpdateHandoff.read()?.id == ticket.id else { return }
     opening = true
     let config = NSWorkspace.OpenConfiguration()

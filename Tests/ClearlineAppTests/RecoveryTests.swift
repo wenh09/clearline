@@ -105,23 +105,24 @@ import Darwin
         let file = folder.appendingPathComponent(update.filename)
         try Data("bad".utf8).write(to: file)
         do {
-            try await model.installUpdate(update, file: file, arm: { _ in XCTFail(); return {} }, open: { _ in XCTFail(); return false }, terminate: { XCTFail() })
+            try await model.installUpdate(update, file: file, arm: { _, _, _ in XCTFail(); return {} })
             XCTFail("corrupt download accepted")
         } catch UpdateError.mismatch {}
         XCTAssertTrue(model.connected)
         try bytes.write(to: file)
-        var actions: [String] = []
-        try await model.installUpdate(update, file: file, arm: { ticket in
+        var armed = false
+        model.showUpdates = true
+        try await model.installUpdate(update, file: file, arm: { ticket, url, sha in
             XCTAssertTrue(model.connected)
             XCTAssertEqual(ticket.resumeID(in: ["fixture"]), "fixture")
-            actions.append("arm")
-            return { XCTFail("successful handoff cancelled") }
-        }, open: { url in
-            XCTAssertFalse(model.packetTunnelActive)
             XCTAssertEqual(url, file)
-            actions.append("open"); return true
-        }, terminate: { actions.append("terminate") })
-        XCTAssertEqual(actions, ["arm", "open", "terminate"])
+            XCTAssertEqual(digest, sha)
+            armed = true
+            return { XCTFail("successful handoff cancelled") }
+        })
+        XCTAssertTrue(armed)
+        XCTAssertFalse(model.showUpdates)
+        XCTAssertFalse(model.packetTunnelActive)
         await stop(model, folder)
     }
     func testUpdateResumeOnceRespectsDisconnectAndPreflight() async throws {
@@ -166,17 +167,18 @@ import Darwin
         let file = folder.appendingPathComponent(update.filename)
         try bytes.write(to: file)
         do {
-            try await app.installUpdate(update, file: file, arm: { _ in throw UpdateError.relaunch },
-                                        open: { _ in XCTFail(); return false }, terminate: { XCTFail() })
+            try await app.installUpdate(update, file: file, arm: { _, _, _ in throw UpdateError.relaunch })
             XCTFail()
         } catch UpdateError.relaunch {}
         XCTAssertTrue(app.connected)
         var cancelled = false
         do {
-            try await app.installUpdate(update, file: file, arm: { _ in { cancelled = true } },
-                                        open: { _ in false }, terminate: { XCTFail() })
+            try await app.installUpdate(update, file: file, arm: { _, url, _ in
+                try Data("changed".utf8).write(to: url)
+                return { cancelled = true }
+            })
             XCTFail()
-        } catch UpdateError.installer {}
+        } catch UpdateError.mismatch {}
         XCTAssertTrue(cancelled)
         await until { app.connected }
         XCTAssertEqual(count(folder), 2)

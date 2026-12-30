@@ -79,6 +79,26 @@ public struct UpdateHandoff: Codable, Equatable, Sendable {
         return ticket
     }
 
+    public enum Step { case wait, openInstaller, checkReceipts, cancel }
+
+    public func step(previousRunning: Bool, clientRunning: Bool, installerOpened: Bool,
+                     now: Date = Date()) -> Step {
+        guard valid(at: now) else { return .cancel }
+        if previousRunning { return .wait }
+        if clientRunning { return .cancel }
+        return installerOpened ? .checkReceipts : .openInstaller
+    }
+
+    public static func verifiedInstaller(_ url: URL, digest: String) -> Bool {
+        guard url.isFileURL, url.pathExtension == "pkg", url.path.hasPrefix("/"),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              let size = attrs[.size] as? NSNumber, (1...268_435_456).contains(size.intValue),
+              let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+              data.count == size.intValue else { return false }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() == digest
+    }
+
     public func receiptsMatch(version: String, receipts: [[String: Any]]) -> Bool {
         let ids = ["org.clearline.client.pkg", "org.clearline.tunnel.pkg"]
         guard receipts.count == ids.count else { return false }
