@@ -79,4 +79,7 @@ let timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { ticket.revoke(); exit(0) }
     }
 }
+guard UpdateHandoff.verifiedInstaller(package, digest: args[3]),
+      kill(ticket.previousPID, 0) == 0 else { exit(1) }
+try FileHandle.standardOutput.write(contentsOf: Data([1]))
 RunLoop.main.run()

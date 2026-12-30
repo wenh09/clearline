@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import ClearlineKit
 
 enum UpdateRelaunch {
@@ -11,22 +12,28 @@ enum UpdateRelaunch {
 
     static func arm(_ ticket: UpdateHandoff, file: URL, digest: String) throws -> () -> Void {
         let watcher = Process()
-        // The app bundle is about to be replaced. Run an independent copy
-        // and unlink it after spawn, while the running process keeps its image.
-        let fm = FileManager.default
-        let source = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ClearlineUpdateAgent")
-        let temp = fm.temporaryDirectory.appendingPathComponent("Clearline-watch-" + ticket.id.uuidString)
-        try fm.createDirectory(at: temp, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? fm.removeItem(at: temp) }
-        let executable = temp.appendingPathComponent("ClearlineUpdateAgent")
-        try fm.copyItem(at: source, to: executable)
-        watcher.executableURL = executable
+        // Execute the sealed helper in place. A disposable executable outside
+        // the app may be rejected by macOS even if Process.run() succeeded.
+        watcher.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ClearlineUpdateAgent")
+        let ready = Pipe()
         watcher.arguments = [ticket.id.uuidString, file.path, digest]
         watcher.standardInput = FileHandle.nullDevice
-        watcher.standardOutput = FileHandle.nullDevice
+        watcher.standardOutput = ready
         watcher.standardError = FileHandle.nullDevice
         try ticket.save()
         do { try watcher.run() } catch { ticket.revoke(); throw error }
+        guard acknowledged(watcher, pipe: ready) else {
+            ticket.revoke()
+            throw CocoaError(.executableLoad)
+        }
         return { ticket.revoke() }
+    }
+
+    static func acknowledged(_ watcher: Process, pipe ready: Pipe, timeout: Int32 = 5000) -> Bool {
+        let input = ready.fileHandleForReading
+        defer { try? input.close() }
+        var fd = pollfd(fd: input.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        return poll(&fd, 1, timeout) > 0 && fd.revents & Int16(POLLIN) != 0 &&
+            (try? input.read(upToCount: 1)) == Data([1]) && watcher.isRunning
     }
 }

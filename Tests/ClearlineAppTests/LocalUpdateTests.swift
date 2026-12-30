@@ -4,6 +4,19 @@ import XCTest
 @testable import Clearline
 
 final class LocalUpdateTests: XCTestCase {
+    func testAgentMustSignalReadinessAndRemainAlive() throws {
+        for (script, expected) in [("exit 1", false), ("sleep 0.4", false),
+                                   ("printf '\\002'; sleep 0.4", false), ("printf '\\001'; sleep 0.4", true)] {
+            let process = Process(), pipe = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-c", script]
+            process.standardOutput = pipe
+            try process.run()
+            XCTAssertEqual(UpdateRelaunch.acknowledged(process, pipe: pipe, timeout: 200), expected)
+            process.waitUntilExit()
+        }
+    }
+
     func testCompatibilityRejectsMissingOrMismatchedComponentsAndDowngrades() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
