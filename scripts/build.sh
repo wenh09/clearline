@@ -46,9 +46,17 @@ for arch in ('arm64', 'x86_64'):
 with open(sys.argv[2], 'wb') as out:
     plistlib.dump({'CFBundleIdentifier': 'org.clearline.tunnel', 'ClearlineCoreHashes': hashes, 'ClearlineTunnelProtocol': 3}, out)
 PYINFO
+# SwiftPM can record the deployment target as the linked SDK. On macOS 26
+# that compatibility mode hides the native toolbar items in this window.
+sdk_path="$(xcrun --sdk macosx --show-sdk-path)"
+sdk_version="$(xcrun --sdk macosx --show-sdk-version)"
+minimum="$(plutil -extract LSMinimumSystemVersion raw Resources/Info.plist)"
 for arch in arm64 x86_64; do
-  swift build -c release --triple "$arch-apple-macosx13.0" --scratch-path "$cache/swift-$arch" -Xswiftc -file-prefix-map -Xswiftc "$repo=/src/clearline" -Xswiftc -file-prefix-map -Xswiftc "$HOME=/home/build" -Xswiftc -debug-prefix-map -Xswiftc "$repo=/src/clearline" > "$cache/build-$arch.log" 2>&1 || { tail -60 "$cache/build-$arch.log" >&2; exit 1; }
-  bin="$(swift build -c release --triple "$arch-apple-macosx13.0" --scratch-path "$cache/swift-$arch" --show-bin-path)"
+  build=(swift build -c release --sdk "$sdk_path" --triple "$arch-apple-macosx$minimum" --scratch-path "$cache/swift-$arch")
+  "${build[@]}" -Xlinker -platform_version -Xlinker macos -Xlinker "$minimum" -Xlinker "$sdk_version" \
+    -Xswiftc -file-prefix-map -Xswiftc "$repo=/src/clearline" -Xswiftc -file-prefix-map -Xswiftc "$HOME=/home/build" \
+    -Xswiftc -debug-prefix-map -Xswiftc "$repo=/src/clearline" > "$cache/build-$arch.log" 2>&1 || { tail -60 "$cache/build-$arch.log" >&2; exit 1; }
+  bin="$("${build[@]}" --show-bin-path)"
   cp "$bin/Clearline" "$cache/ui-$arch"
   cp "$bin/ClearlineUpdateAgent" "$cache/update-$arch"
   cp "$bin/ClearlineNetworkAgent" "$cache/agent-$arch"
@@ -93,10 +101,19 @@ cp "$tunnel_info" "$payload/Library/PrivilegedHelperTools/org.clearline.tunnel.v
 cp Resources/org.clearline.tunnel.plist "$payload/Library/LaunchDaemons/"
 chmod 755 "$payload/Library/PrivilegedHelperTools/org.clearline.tunnel"
 chmod 644 "$payload/Library/PrivilegedHelperTools/org.clearline.tunnel.version.plist" "$payload/Library/LaunchDaemons/org.clearline.tunnel.plist"
-pkgbuild --root "$payload" --ownership recommended --scripts scripts/tunnel-installer --identifier org.clearline.tunnel.pkg --version 0.3.0.34 "$app/Contents/Resources/ClearlineSystemTunnel.pkg" >/dev/null
+pkgbuild --root "$payload" --ownership recommended --scripts scripts/tunnel-installer --identifier org.clearline.tunnel.pkg --version 0.3.0.35 "$app/Contents/Resources/ClearlineSystemTunnel.pkg" >/dev/null
 rm -rf "$payload"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
+for arch in arm64 x86_64; do
+  metadata="$(xcrun vtool -arch "$arch" -show-build "$app/Contents/MacOS/去美国")"
+  linked_sdk="$(awk '$1 == "sdk" { print $2 }' <<< "$metadata")"
+  min_os="$(awk '$1 == "minos" { print $2 }' <<< "$metadata")"
+  if [[ "$linked_sdk" != "$sdk_version" || "$min_os" != "$minimum" ]]; then
+    echo "Unexpected $arch app SDK/minimum: $linked_sdk/$min_os, expected $sdk_version/$minimum" >&2
+    exit 1
+  fi
+done
 installer_parts="$(mktemp -d "$cache/installer-parts.XXXXXX")"
 app_payload="$(mktemp -d "$cache/application-payload.XXXXXX")"
 mkdir -p "$app_payload/Applications" "$installer_parts/scripts"
@@ -113,7 +130,7 @@ for component in components:
     component['BundleIsRelocatable'] = False
 with open(sys.argv[1], 'wb') as f: plistlib.dump(components, f)
 PYCOMP
-pkgbuild --root "$app_payload" --component-plist "$installer_parts/components.plist" --ownership recommended --scripts "$installer_parts/scripts" --identifier org.clearline.client.pkg --version 0.3.0.34 "$installer_parts/ClearlineApplication.pkg" >/dev/null
+pkgbuild --root "$app_payload" --component-plist "$installer_parts/components.plist" --ownership recommended --scripts "$installer_parts/scripts" --identifier org.clearline.client.pkg --version 0.3.0.35 "$installer_parts/ClearlineApplication.pkg" >/dev/null
 cp "$app/Contents/Resources/ClearlineSystemTunnel.pkg" "$installer_parts/"
 productbuild --synthesize --product Resources/InstallerRequirements.plist --package "$installer_parts/ClearlineApplication.pkg" --package "$installer_parts/ClearlineSystemTunnel.pkg" "$installer_parts/distribution.xml" >/dev/null
 python3 - "$installer_parts/distribution.xml" <<'PYTITLE'

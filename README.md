@@ -4,11 +4,11 @@
 
 macOS 上连接自有服务器的客户端。每位用户授权自己的 DigitalOcean 账号，优先选择并复用已有服务器和套餐，也可导入已有连接。
 
-[下载第34版 macOS 完整安装包（原名轻连）](https://github.com/wenh09/clearline/releases/download/v0.3.0-build34/Clearline-macOS-build34.pkg)　[最新发布说明](https://github.com/wenh09/clearline/releases/latest)
+[下载第35版 macOS 完整安装包（原名轻连）](https://github.com/wenh09/clearline/releases/download/v0.3.0-build35/Clearline-macOS-build35.pkg)　[最新发布说明](https://github.com/wenh09/clearline/releases/latest)
 
 **「去美国」只保留一个连接模式，点击“连接”或“断开”操作。** 第28版起，中国大陆IP、白名单和内网默认直连，其他公网流量通过自己的服务器。ChatGPT、Claude等受保护域名始终优先走隧道。退出或主动断开时恢复原网络。
 
-第34版采用 macOS 原生标题栏和窗口按钮。关闭窗口（⌘W）或最小化（⌘M）会保留当前连接，点击菜单栏图标中的“打开「去美国」”可恢复窗口。退出应用（⌘Q）才会断开并恢复网络。直接运行完整安装包时，安装器会先检查正在运行的旧版。
+第35版修复了原生工具栏中标志、应用名称和测速按钮消失的问题。窗口按钮仍由 macOS 管理。关闭窗口（⌘W）或最小化（⌘M）会保留当前连接，点击菜单栏图标中的“打开「去美国」”可恢复窗口。退出应用（⌘Q）才会断开并恢复网络。直接运行完整安装包时，安装器会先检查正在运行的旧版。
 
 ## 检查更新
 
