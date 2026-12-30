@@ -235,6 +235,11 @@ import Combine
         }
     }
     @Published var activity: [String] = []
+    @Published var showUpdates = false
+    var canCheckUpdates: Bool {
+        !showUpdates && !busy && !diagnosticRunning && !showTransfer && !showImport &&
+        !showCloudSetup && !showNetworkCheck && !showTunnelDiagnostic && !needsTunnelApproval
+    }
     @Published var showImport = false
     @Published var showCloudSetup = false
     @Published var showNetworkCheck = false
@@ -727,11 +732,32 @@ import Combine
         try profileSaver(updated); profiles = updated; log("加密迁移文件已导入")
     }
     func quit() {
+        Task { if await prepareToQuit() { NSApp.terminate(nil) } }
+    }
+
+    func installUpdate(_ update: ReleaseUpdate, file: URL,
+                       open: @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) },
+                       terminate: @MainActor () -> Void = { NSApp.terminate(nil) }) async throws {
+        // Fail before touching the live connection if the cache was changed or evicted.
+        try await ReleaseClient.recheck(update, file: file)
+        guard !busy, !diagnosticRunning else { throw UpdateError.busy }
+        guard await prepareToQuit() else { throw UpdateError.restore }
+        defer { if state == .disconnecting { state = .idle } }
+        try await ReleaseClient.recheck(update, file: file)
+        guard open(file) else { throw UpdateError.installer }
+        terminate()
+    }
+
+    private func prepareToQuit() async -> Bool {
         if diagnosticRunning { stopTunnelDiagnostic() }
         preflightTask?.cancel(); preflightID = nil
         wantsConnection = false; waitingForNetwork = false; networkCheckTask?.cancel(); retryTask?.cancel(); connectTimeout?.cancel(); session = UUID()
         let token = session
-        Task { guard await clean(), session == token else { return }; NSApp.terminate(nil) }
+        state = .disconnecting
+        let restored = await clean()
+        guard session == token else { return false }
+        if !restored { state = .failed; statusNote = message }
+        return restored
     }
     private func writeAssistantStatus() {
         let country = exitVerification?.country

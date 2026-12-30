@@ -52,6 +52,9 @@ final class ClearlineAppDelegate: NSObject, NSApplicationDelegate, ObservableObj
         .windowResizability(.contentSize)
         .windowStyle(.hiddenTitleBar)
         .commands {
+            CommandGroup(after: .appInfo) {
+                UpdateMenuButton().environmentObject(model)
+            }
             CommandGroup(replacing: .newItem) {
                 Button("导入配置…") { model.openTransfer(importing: true) }
                     .keyboardShortcut("o").disabled(model.connected || model.busy || model.loadingProfiles)
@@ -88,6 +91,7 @@ private struct MenuContents: View {
             .disabled(model.loadingProfiles || model.state == .disconnecting)
         Divider()
         Button("直连域名…") { DirectDomainEditor.show() }.disabled(model.busy)
+        UpdateMenuButton()
         Button("打开轻连") { ClearlineAppDelegate.showMainWindow(using: openWindow) }
         Divider()
         Button("退出轻连") { model.quit() }
@@ -157,6 +161,7 @@ struct MainView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(NSColor.windowBackgroundColor))
         .onAppear { appDelegate.openWindow = openWindow }
+        .sheet(isPresented: $model.showUpdates) { UpdateSheet().environmentObject(model) }
         .sheet(isPresented: $model.showImport) { ImportView().environmentObject(model) }
         .sheet(isPresented: $model.showTransfer) { TransferView(importing: model.transferImport).environmentObject(model) }
         .sheet(isPresented: $model.showCloudSetup, onDismiss: {

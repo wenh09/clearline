@@ -1,4 +1,5 @@
 import ClearlineKit
+import CryptoKit
 import XCTest
 import Network
 import AppKit
@@ -93,6 +94,30 @@ import Darwin
     private func stop(_ model: AppModel, _ folder: URL) async {
         model.disconnect(); await until { model.state == .idle }
         try? FileManager.default.removeItem(at: folder)
+    }
+    func testUpdateChecksFileBeforeDisconnectAndHandsOffAfterCleanup() async throws {
+        let (model, folder) = try fixture(failures: 0)
+        await loaded(model); model.connect()
+        await until { model.connected }
+        let bytes = Data("verified fixture".utf8)
+        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let update = ReleaseUpdate(build: 100, tag: "v0.4.0-build100", size: Int64(bytes.count), sha256: digest)
+        let file = folder.appendingPathComponent(update.filename)
+        try Data("bad".utf8).write(to: file)
+        do {
+            try await model.installUpdate(update, file: file, open: { _ in XCTFail(); return false }, terminate: { XCTFail() })
+            XCTFail("corrupt download accepted")
+        } catch UpdateError.mismatch {}
+        XCTAssertTrue(model.connected)
+        try bytes.write(to: file)
+        var actions: [String] = []
+        try await model.installUpdate(update, file: file, open: { url in
+            XCTAssertFalse(model.packetTunnelActive)
+            XCTAssertEqual(url, file)
+            actions.append("open"); return true
+        }, terminate: { actions.append("terminate") })
+        XCTAssertEqual(actions, ["open", "terminate"])
+        await stop(model, folder)
     }
     func testRecoversAfterSevenFailuresAndClearsOldError() async throws {
         let (model, folder) = try fixture(failures: 7)
