@@ -283,3 +283,65 @@ func TestLaunchRejectsLegacyModesBeforeAnyNetworkOperation(t *testing.T) {
 		}
 	}
 }
+
+// Use a virtual clock and local pipes. Each one-off DNS lookup opens a
+// separate UDP endpoint, as clients randomizing source ports do.
+func TestDNSBurstReleasesFinishedSockets(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		p := &packetStack{ctx: ctx, tunnel: &packetTestTunnel{}, dnsSlots: make(chan struct{}, maxConcurrentDNSQueries)}
+		var budget flowBudget
+		id := stack.TransportEndpointID{LocalPort: 53}
+		for i := 0; i < maxDNSUDP; i++ {
+			id.RemotePort = uint16(i + 1)
+			if !budget.allow(id, true) {
+				t.Fatal("early limit")
+			}
+			a, b := net.Pipe()
+			defer a.Close()
+			go func(id stack.TransportEndpointID) {
+				defer budget.release(id, true)
+				p.serveDNS(&datagramStream{Conn: b}, "udp")
+			}(id)
+			if err := writeDatagram(a, dnsConcurrencyQuery(t, "dual.example.", uint16(i))); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := readDatagram(a); err != nil {
+				t.Fatal(err)
+			}
+		}
+		synctest.Wait()
+		if budget.snapshot().DNSUDP != maxDNSUDP {
+			t.Fatal("fixture did not fill DNS budget")
+		}
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		if n := budget.snapshot().DNSUDP; n != 0 {
+			t.Fatalf("%d completed DNS sockets still taking slots after 3 seconds", n)
+		}
+		if !budget.allow(id, true) {
+			t.Fatal("next lookup blocked")
+		}
+		budget.release(id, true)
+	})
+}
+
+func TestDNSIdleDeadlineKeepsPendingReply(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		upstream := &gatedDNSTunnel{entered: make(chan string, 1), release: make(chan struct{})}
+		p := &packetStack{ctx: context.Background(), tunnel: upstream, dnsSlots: make(chan struct{}, maxConcurrentDNSQueries)}
+		a, b := net.Pipe()
+		defer a.Close()
+		go p.serveDNS(&datagramStream{Conn: b}, "udp")
+		if err := writeDatagram(a, dnsConcurrencyQuery(t, "slow.example.", 7)); err != nil {
+			t.Fatal(err)
+		}
+		<-upstream.entered
+		time.Sleep(3 * time.Second)
+		close(upstream.release)
+		if _, err := readDatagram(a); err != nil {
+			t.Fatalf("in-flight response cancelled: %v", err)
+		}
+	})
+}

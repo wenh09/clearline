@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct UpdateMenuButton: View {
     @EnvironmentObject private var model: AppModel
@@ -15,12 +16,14 @@ struct UpdateMenuButton: View {
 
 struct UpdateSheet: View {
     enum Phase {
-        case checking, current, available(ReleaseUpdate), downloading(ReleaseUpdate)
+        case checking, inspecting, current, available(ReleaseUpdate), downloading(ReleaseUpdate)
         case ready(ReleaseUpdate, URL), installing, failed(String)
     }
 
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    @State private var localCopy: URL?
+    @State private var selectingPackage = false
     @State private var phase: Phase = .checking
     @State private var task: Task<Void, Never>?
     private let build = Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0
@@ -31,13 +34,17 @@ struct UpdateSheet: View {
             HStack(spacing: 12) {
                 Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 48, height: 48)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("轻连更新").font(.title2.weight(.semibold))
+                    Text("检查更新").font(.title2.weight(.semibold))
                     Text("当前为第\(build)版").foregroundStyle(.secondary)
                 }
             }
             Divider()
             content
                 .fixedSize(horizontal: false, vertical: true)
+            if canSelectLocal {
+                Button("选择本地安装包…") { selectingPackage = true }
+                    .buttonStyle(.link)
+            }
             HStack {
                 Link("GitHub 发布说明", destination: page)
                 Spacer()
@@ -47,12 +54,35 @@ struct UpdateSheet: View {
         .padding(24).frame(width: 430)
         .interactiveDismissDisabled(installing)
         .onAppear { check() }
-        .onDisappear { task?.cancel() }
+        .fileImporter(isPresented: $selectingPackage, allowedContentTypes: [UTType(filenameExtension: "pkg") ?? .package]) { result in
+            guard case let .success(source) = result else { return }
+            phase = .inspecting
+            run(fallback: .localInvalid) {
+                let accessed = source.startAccessingSecurityScopedResource()
+                defer { if accessed { source.stopAccessingSecurityScopedResource() } }
+                let (update, file) = try await LocalUpdate.prepare(source, current: build)
+                if Task.isCancelled { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+                else { localCopy = file }
+                return .ready(update, file)
+            }
+        }
+        .onDisappear {
+            task?.cancel()
+            if !installing, let localCopy { try? FileManager.default.removeItem(at: localCopy.deletingLastPathComponent()) }
+        }
+    }
+
+    private var canSelectLocal: Bool {
+        switch phase {
+        case .checking, .current, .available, .failed: return true
+        default: return false
+        }
     }
 
     private var page: URL {
         switch phase {
-        case .available(let u), .downloading(let u), .ready(let u, _): return u.page
+        case .available(let u), .downloading(let u): return u.page
+        case .ready(let u, _) where !u.tag.isEmpty: return u.page
         default: return ReleaseUpdate.releases.appendingPathComponent("latest")
         }
     }
@@ -60,16 +90,22 @@ struct UpdateSheet: View {
     @ViewBuilder private var content: some View {
         switch phase {
         case .checking: progress("正在检查最新正式版…")
-        case .current: Text("已是最新版本，无需更新。")
+        case .inspecting: progress("正在检查本地安装包…")
+        case .current: Text("GitHub 暂无更高的正式版。")
         case .available(let u):
             Text("发现第\(u.build)版").font(.headline)
-            Text("完整安装包约\(ByteCountFormatter.string(fromByteCount: u.size, countStyle: .file))，包含轻连和网络组件。下载时保持连接，校验通过后再由你决定何时安装。")
+            Text("完整安装包约\(ByteCountFormatter.string(fromByteCount: u.size, countStyle: .file))，包含「去美国」和网络组件。下载时保持连接，校验通过后再由你决定何时安装。")
         case .downloading(let u): progress("正在下载并校验第\(u.build)版…")
         case .ready(let u, _):
-            Label("第\(u.build)版已通过 SHA-256 校验", systemImage: "checkmark.circle.fill")
-                .foregroundStyle(.teal).font(.headline)
-            Text("请先保存工作。继续后轻连会断开连接、恢复网络设置并打开系统安装器。安装时需管理员确认。")
-            Text("无需卸载。完成后重新打开轻连并连接。").foregroundStyle(.secondary)
+            if u.tag.isEmpty {
+                Text("本地安装包 · 第\(u.build)版").font(.headline)
+                Text("已核对版本和组件，未验证发布者。请只安装来源可信的文件。")
+            } else {
+                Label("第\(u.build)版已通过 SHA-256 校验", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.teal).font(.headline)
+            }
+            Text("请先保存工作。继续后「去美国」会断开连接、恢复网络设置并打开系统安装器。安装时需管理员确认。")
+            Text(model.connected ? "安装成功后会自动重启「去美国」并恢复当前连接。" : "安装成功后会自动重启「去美国」，保持未连接。").foregroundStyle(.secondary)
         case .installing: progress("正在准备安装，请稍候…")
         case .failed(let message): Text(message)
         }
@@ -81,7 +117,7 @@ struct UpdateSheet: View {
 
     @ViewBuilder private var buttons: some View {
         switch phase {
-        case .checking, .downloading: cancel("取消")
+        case .checking, .inspecting, .downloading: cancel("取消")
         case .current: cancel("完成")
         case .available(let u):
             cancel("稍后")
@@ -117,6 +153,10 @@ struct UpdateSheet: View {
     }
     private func run(fallback: UpdateError, operation: @escaping @MainActor () async throws -> Phase) {
         task?.cancel()
+        if let localCopy, !installing {
+            try? FileManager.default.removeItem(at: localCopy.deletingLastPathComponent())
+            self.localCopy = nil
+        }
         task = Task { @MainActor in
             do {
                 let next = try await operation()

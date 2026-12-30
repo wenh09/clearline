@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -16,6 +17,7 @@ type dnsWatch struct {
 	active  *originalDNS
 	next    time.Time
 	lastErr error
+	dirty   atomic.Bool
 }
 
 func (o *originalDNS) current(ctx context.Context) (*originalDNS, error) {
@@ -27,6 +29,11 @@ func (o *originalDNS) current(ctx context.Context) (*originalDNS, error) {
 	defer w.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if w.dirty.Swap(false) {
+		// The same interface name and resolver can belong to a new network.
+		w.active = nil
+		w.next = time.Time{}
 	}
 	if time.Now().Before(w.next) {
 		return w.active, w.lastErr
@@ -52,4 +59,39 @@ func (o *originalDNS) current(ctx context.Context) (*originalDNS, error) {
 	w.lastErr = nil
 	w.next = time.Now().Add(2 * time.Second)
 	return w.active, nil
+}
+
+// Do not block the control loop on a scutil/route subprocess. The next
+// local lookup refreshes the path, even inside the usual two-second window.
+func (r *packetRouting) networkChanged() {
+	if r != nil && r.original != nil && r.original.watch != nil {
+		r.original.watch.dirty.Store(true)
+	}
+}
+
+// A VPN can disappear while a request is in flight. Retry once on a *new*
+// resolver snapshot only. Never send a private name to the overseas resolver.
+func (o *originalDNS) resolve(ctx context.Context, query []byte) (*originalDNS, []byte, error) {
+	snapshot, err := o.current(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		reply, e := dnsThroughServers(ctx, snapshot.path, query, snapshot.servers, true)
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		if o.watch == nil {
+			return snapshot, reply, e
+		}
+		current, err := o.current(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		if current == snapshot {
+			return snapshot, reply, e
+		}
+		snapshot = current
+	}
+	return nil, nil, errors.New("网络切换中，请重新解析域名")
 }

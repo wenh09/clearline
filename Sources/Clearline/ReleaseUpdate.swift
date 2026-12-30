@@ -4,8 +4,11 @@ import Darwin
 
 enum UpdateError: String, LocalizedError {
     case busy = "连接状态正在变化，请稍后再试。"
-    case restore = "原网络尚未恢复，已停止安装。请关闭此窗口并检查轻连的连接状态。"
-    case badVersion = "无法读取轻连的当前版本。"
+    case relaunch = "无法启动更新助手，已停止安装。请重新打开应用后再试。"
+    case restore = "原网络尚未恢复，已停止安装。请关闭此窗口并检查「去美国」的连接状态。"
+    case localInvalid = "请选择包含「去美国」和配套网络组件的完整安装包。"
+    case notNewer = "所选安装包的版本不高于当前版本。"
+    case badVersion = "无法读取「去美国」的当前版本。"
     case unavailable = "无法获取正式版信息，请稍后重试或查看发布页。"
     case limited = "GitHub 暂时限制了访问频率，请稍后重试。"
     case invalid = "发布信息缺少匹配的完整安装包或校验值，请查看发布页。"
@@ -22,9 +25,11 @@ struct ReleaseUpdate: Equatable, Sendable {
     let tag: String
     let size: Int64
     let sha256: String
-    var filename: String { "Clearline-macOS-build\(build).pkg" }
+    var filename: String { "去美国-第\(build)版.pkg" }
+    // Keep the remote asset path compatible with previously shipped updaters.
+    private static func assetName(_ build: Int) -> String { "Clearline-macOS-build\(build).pkg" }
     var page: URL { Self.releases.appendingPathComponent("tag/\(tag)") }
-    var url: URL { Self.releases.appendingPathComponent("download/\(tag)/\(filename)") }
+    var url: URL { Self.releases.appendingPathComponent("download/\(tag)/\(Self.assetName(build))") }
 
     private struct Release: Decodable {
         struct Asset: Decodable {
@@ -47,7 +52,7 @@ struct ReleaseUpdate: Equatable, Sendable {
             throw UpdateError.invalid
         }
         guard build > current else { return nil }
-        let assets = r.assets.filter { $0.name == "Clearline-macOS-build\(build).pkg" }
+        let assets = r.assets.filter { $0.name == Self.assetName(build) }
         guard assets.count == 1, let asset = assets.first, (1...268_435_456).contains(asset.size),
               let digest = asset.digest,
               digest.range(of: #"^sha256:[a-f0-9]{64}\z"#, options: .regularExpression) != nil else {

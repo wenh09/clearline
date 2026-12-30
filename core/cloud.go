@@ -165,7 +165,7 @@ func cloudCallback(ctx context.Context, listener net.Listener, state string) (<-
 			case codes <- "":
 			default:
 			}
-			fmt.Fprint(w, "授权已取消，可返回轻连。")
+			fmt.Fprint(w, "授权已取消，可返回「去美国」。")
 			return
 		}
 		if len(q["code"]) != 1 || len(q.Get("code")) < 1 || len(q.Get("code")) > 4096 {
@@ -174,7 +174,7 @@ func cloudCallback(ctx context.Context, listener net.Listener, state string) (<-
 		}
 		select {
 		case codes <- q.Get("code"):
-			fmt.Fprint(w, "授权完成，请返回轻连。")
+			fmt.Fprint(w, "授权完成，请返回「去美国」。")
 		default:
 			http.Error(w, "授权已处理", http.StatusConflict)
 		}
@@ -198,7 +198,7 @@ func (c *cloudService) login(ctx context.Context) error {
 	state, verifier := cloudRandom(32), cloudRandom(32)
 	codes, stop := cloudCallback(ctx, listener, state)
 	defer stop()
-	body := map[string]any{"client_name": "Clearline for macOS", "redirect_uris": []string{redirect}, "token_endpoint_auth_method": "none", "grant_types": []string{"authorization_code", "refresh_token"}, "response_types": []string{"code"}}
+	body := map[string]any{"client_name": "去美国", "redirect_uris": []string{redirect}, "token_endpoint_auth_method": "none", "grant_types": []string{"authorization_code", "refresh_token"}, "response_types": []string{"code"}}
 	if c.state.ClientID == "" {
 		var registered struct {
 			ClientID     string `json:"client_id"`

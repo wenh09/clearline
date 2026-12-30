@@ -8,7 +8,7 @@ import Darwin
 @testable import Clearline
 
 @MainActor final class RecoveryTests: XCTestCase {
-    private func fixture(failures: Int, permanent: Bool = false, retained: Bool = false, monitorSystemEvents: Bool = false, pause: @escaping (Int) -> TimeInterval = { Double($0) * 0.005 }, preflight: @escaping (Profile, Int?, Bool) async -> NetworkPreflight = { _, _, _ in .init() }, prepare: @escaping () throws -> Bool = { true }) throws -> (AppModel, URL) {
+    private func fixture(failures: Int, relaunch: UpdateHandoff? = nil, permanent: Bool = false, retained: Bool = false, monitorSystemEvents: Bool = false, pause: @escaping (Int) -> TimeInterval = { Double($0) * 0.005 }, preflight: @escaping (Profile, Int?, Bool) async -> NetworkPreflight = { _, _, _ in .init() }, prepare: @escaping () throws -> Bool = { true }) throws -> (AppModel, URL) {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Clearline-recovery-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let quoted = "'" + folder.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
@@ -76,7 +76,7 @@ import Darwin
         }
         for path in [core, agent] { try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path.path) }
         // These fixtures neither read Keychain nor touch system network settings.
-        let model = AppModel(configurationLoader: { _ in [Profile(id: "fixture", name: "示例服务器", kind: "hysteria2", config: "hy2://fixture@127.0.0.1")] }, coreExecutable: core, agentExecutable: agent, recoveryFile: folder.appendingPathComponent("network.plist"), monitorSystemEvents: monitorSystemEvents, reconnectPause: pause, connectionCheckPause: 10_000_000, assistantStatus: AssistantStatusStore(), preflight: preflight, preparePacketTunnel: prepare, readExceptions: { ["*.example.org", "192.0.2.0/24"] }, tunnelRecoveryPending: { false })
+        let model = AppModel(relaunch: relaunch, configurationLoader: { _ in [Profile(id: "fixture", name: "示例服务器", kind: "hysteria2", config: "hy2://fixture@127.0.0.1")] }, coreExecutable: core, agentExecutable: agent, recoveryFile: folder.appendingPathComponent("network.plist"), monitorSystemEvents: monitorSystemEvents, reconnectPause: pause, connectionCheckPause: 10_000_000, assistantStatus: AssistantStatusStore(), preflight: preflight, preparePacketTunnel: prepare, readExceptions: { ["*.example.org", "192.0.2.0/24"] }, tunnelRecoveryPending: { false })
         return (model, folder)
     }
     private func count(_ folder: URL) -> Int {
@@ -105,20 +105,84 @@ import Darwin
         let file = folder.appendingPathComponent(update.filename)
         try Data("bad".utf8).write(to: file)
         do {
-            try await model.installUpdate(update, file: file, open: { _ in XCTFail(); return false }, terminate: { XCTFail() })
+            try await model.installUpdate(update, file: file, arm: { _ in XCTFail(); return {} }, open: { _ in XCTFail(); return false }, terminate: { XCTFail() })
             XCTFail("corrupt download accepted")
         } catch UpdateError.mismatch {}
         XCTAssertTrue(model.connected)
         try bytes.write(to: file)
         var actions: [String] = []
-        try await model.installUpdate(update, file: file, open: { url in
+        try await model.installUpdate(update, file: file, arm: { ticket in
+            XCTAssertTrue(model.connected)
+            XCTAssertEqual(ticket.resumeID(in: ["fixture"]), "fixture")
+            actions.append("arm")
+            return { XCTFail("successful handoff cancelled") }
+        }, open: { url in
             XCTAssertFalse(model.packetTunnelActive)
             XCTAssertEqual(url, file)
             actions.append("open"); return true
         }, terminate: { actions.append("terminate") })
-        XCTAssertEqual(actions, ["open", "terminate"])
+        XCTAssertEqual(actions, ["arm", "open", "terminate"])
         await stop(model, folder)
     }
+    func testUpdateResumeOnceRespectsDisconnectAndPreflight() async throws {
+        let connected = UpdateHandoff(target: 30, reconnect: true, profileID: "fixture")
+        let (app, folder) = try fixture(failures: 0, relaunch: connected)
+        await until { app.connected }
+        XCTAssertTrue(app.packetTunnelActive)
+        app.disconnect()
+        await until { app.state == .idle }
+        app.reloadProfiles()
+        await loaded(app)
+        XCTAssertFalse(app.busy)
+        XCTAssertEqual(count(folder), 1)
+        await stop(app, folder)
+
+        let (blocked, dir) = try fixture(failures: 0, relaunch: connected, preflight: { _, _, _ in .init(otherSystemProxy: true) })
+        await until { blocked.showNetworkCheck }
+        XCTAssertEqual(count(dir), 0)
+        await stop(blocked, dir)
+    }
+
+    func testNoUnrequestedConnectionAfterUpdate() async throws {
+        for ticket in [UpdateHandoff(target: 30, reconnect: false, profileID: nil),
+                       UpdateHandoff(target: 30, reconnect: true, profileID: "missing"),
+                       UpdateHandoff(target: 30, reconnect: true, profileID: "fixture", now: Date(timeIntervalSince1970: 1))] {
+            let (app, folder) = try fixture(failures: 0, relaunch: ticket)
+            await loaded(app)
+            XCTAssertFalse(app.busy)
+            XCTAssertFalse(app.connected)
+            XCTAssertEqual(count(folder), 0)
+            await stop(app, folder)
+        }
+    }
+
+    func testFailedUpdateLeavesOrRestoresConnection() async throws {
+        let (app, folder) = try fixture(failures: 0)
+        await loaded(app); app.connect()
+        await until { app.connected }
+        let bytes = Data("local fixture".utf8)
+        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let update = ReleaseUpdate(build: 100, tag: "", size: Int64(bytes.count), sha256: digest)
+        let file = folder.appendingPathComponent(update.filename)
+        try bytes.write(to: file)
+        do {
+            try await app.installUpdate(update, file: file, arm: { _ in throw UpdateError.relaunch },
+                                        open: { _ in XCTFail(); return false }, terminate: { XCTFail() })
+            XCTFail()
+        } catch UpdateError.relaunch {}
+        XCTAssertTrue(app.connected)
+        var cancelled = false
+        do {
+            try await app.installUpdate(update, file: file, arm: { _ in { cancelled = true } },
+                                        open: { _ in false }, terminate: { XCTFail() })
+            XCTFail()
+        } catch UpdateError.installer {}
+        XCTAssertTrue(cancelled)
+        await until { app.connected }
+        XCTAssertEqual(count(folder), 2)
+        await stop(app, folder)
+    }
+
     func testRecoversAfterSevenFailuresAndClearsOldError() async throws {
         let (model, folder) = try fixture(failures: 7)
         await loaded(model); model.connect()

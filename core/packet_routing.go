@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -143,6 +144,7 @@ func (c *fakeIPCache) lookup(ip netip.Addr) (string, bool) {
 }
 
 type packetRouting struct {
+	family   atomic.Pointer[exitFamily]
 	policy   RoutingPolicy
 	direct   Tunnel
 	names    *fakeIPCache
@@ -170,7 +172,7 @@ func (r *packetRouting) dial(ctx context.Context, tunnel Tunnel, network, addres
 			if name == "" {
 				return nil, errors.New("分流 DNS 缓存已变化，请重新解析域名")
 			}
-			if r.policy.Mode == "full" && r.policy.Route(name) == "direct" {
+			if r.policy.Mode == "full" && !r.policy.forced(name) && r.policy.exceptions.match(name) {
 				return r.directMapped(ctx, name, ip.Is6(), network, port)
 			}
 			if r.scoped && r.policy.Route(name) != "tunnel" {
@@ -180,6 +182,9 @@ func (r *packetRouting) dial(ctx context.Context, tunnel Tunnel, network, addres
 		}
 	}
 	if r.policy.Mode == "full" {
+		if port == "853" {
+			return tunnel.DialContext(ctx, network, address)
+		}
 		if r.policy.Route(host) == "direct" {
 			if r.direct == nil {
 				return nil, errors.New("白名单直连不可用")
@@ -215,7 +220,14 @@ func (r *packetRouting) dns(ctx context.Context, tunnel Tunnel, query []byte) ([
 		if !ai {
 			return r.exceptionDNS(ctx, query, question)
 		}
+		family := r.family.Load()
 		reply, err := dnsThroughTunnel(ctx, tunnel, query)
+		if err == nil && family != nil && !family.ipv6.Load() {
+			reply = family.preferIPv4(ctx, tunnel, question, reply)
+		}
+		if err == nil && r.policy.forced(question.Name.String()) {
+			return r.protectName(reply, question)
+		}
 		if err == nil && r.original != nil {
 			if ch, ok := r.original.probes.Load(strings.ToLower(question.Name.String())); ok {
 				select {

@@ -5,7 +5,7 @@ if [ -e "$state_file" ]; then
     client_pid=$(/usr/libexec/PlistBuddy -c 'Print clientPID' "$state_file" 2>/dev/null || true)
     case "$client_pid" in ''|*[!0-9]*) client_pid=0;; esac
     if [ "$client_pid" -gt 0 ] && kill -0 "$client_pid" 2>/dev/null; then
-        echo '请先在 Clearline 中断开全局隧道，再更新网络组件。' >&2
+        echo '请先在「去美国」中断开全局隧道，再更新网络组件。' >&2
         exit 1
     fi
 fi

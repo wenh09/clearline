@@ -90,7 +90,7 @@ func privateDestination(ip netip.Addr) bool {
 }
 
 // Capture DNS *before* installing routes. Never use this resolver as a
-// fallback for a failed proxied lookup. Only explicit exceptions reach it.
+// fallback for a failed proxied lookup. Only local DNS rules reach it.
 type originalDNS struct {
 	watch    *dnsWatch
 	pathID   string
@@ -154,11 +154,7 @@ func (r *packetRouting) exceptionDNS(ctx context.Context, query []byte, question
 	if r.original == nil {
 		return nil, errors.New("原网络 DNS 不可用")
 	}
-	snapshot, err := r.original.current(ctx)
-	if err != nil {
-		return nil, err
-	}
-	reply, err := dnsThroughServers(ctx, snapshot.path, query, snapshot.servers, true)
+	snapshot, reply, err := r.original.resolve(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -193,6 +189,9 @@ func (r *packetRouting) exceptionDNS(ctx context.Context, query []byte, question
 	if err := flattenException(&response, question); err != nil {
 		return nil, err
 	}
+	// DNS locality does not entitle an overseas CDN to a direct connection.
+	// Only explicit exceptions can override the destination IP rule.
+	explicit := r.policy.exceptions.match(canonicalHost(question.Name.String()))
 	var mapped bool
 	kept := response.Answers[:0]
 	for i := range response.Answers {
@@ -211,7 +210,7 @@ func (r *packetRouting) exceptionDNS(ctx context.Context, query []byte, question
 		if fakeIPv4.Contains(ip.Unmap()) || fakeIPv6.Contains(ip) || tunnelSubnet.Contains(ip.Unmap()) {
 			return nil, errors.New("原网络 DNS 地址与虚拟网卡冲突")
 		}
-		if privateDestination(ip.Unmap()) {
+		if privateDestination(ip.Unmap()) || (!explicit && ip.Unmap().IsGlobalUnicast()) {
 			kept = append(kept, *a)
 			continue
 		}

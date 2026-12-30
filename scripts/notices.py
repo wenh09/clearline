@@ -8,6 +8,11 @@ while raw.strip():
  raw=raw.lstrip();item,end=decoder.raw_decode(raw);raw=raw[end:];modules.append(item)
 with open(output,'w') as f:
  f.write('Clearline 0.3.0 — Open-source component notices\n\n')
+ region=pathlib.Path('core/region')
+ for name in ('IPv4-IPv6-LICENSE','Domains-LICENSE'):
+  f.write(name+'\n'+(region/name).read_text()+'\n')
+ for line in (region/'mainland.txt').read_text().splitlines()[:3]:
+  f.write(line+'\n')
  for item in modules:
   if item.get('Main'): continue
   folder=pathlib.Path(item.get('Dir',''))

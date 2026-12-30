@@ -20,6 +20,11 @@ if [[ -z "$go_bin" ]]; then
     go_bin="$cache/toolchain/go/bin/go"
   fi
 fi
+# Refresh only at build time. Installed apps never download routing data.
+# Reproducible builds can explicitly pin the checked-in snapshot.
+if [[ "${CLEARLINE_PIN_REGION:-0}" != 1 ]]; then
+  python3 scripts/update-region.py --if-stale
+fi
 export GOPATH="${CLEARLINE_GOPATH:-$cache/gopath}"
 export GOCACHE="${CLEARLINE_GOCACHE:-$cache/gocache}"
 export GOPROXY="${CLEARLINE_GOPROXY:-https://proxy.golang.org|https://goproxy.cn|direct}"
@@ -45,20 +50,28 @@ for arch in arm64 x86_64; do
   swift build -c release --triple "$arch-apple-macosx13.0" --scratch-path "$cache/swift-$arch" -Xswiftc -file-prefix-map -Xswiftc "$repo=/src/clearline" -Xswiftc -file-prefix-map -Xswiftc "$HOME=/home/build" -Xswiftc -debug-prefix-map -Xswiftc "$repo=/src/clearline" > "$cache/build-$arch.log" 2>&1 || { tail -60 "$cache/build-$arch.log" >&2; exit 1; }
   bin="$(swift build -c release --triple "$arch-apple-macosx13.0" --scratch-path "$cache/swift-$arch" --show-bin-path)"
   cp "$bin/Clearline" "$cache/ui-$arch"
+  cp "$bin/ClearlineUpdateAgent" "$cache/update-$arch"
   cp "$bin/ClearlineNetworkAgent" "$cache/agent-$arch"
   swift build -c release --product ClearlineTunnelAgent --triple "$arch-apple-macosx13.0" --scratch-path "$cache/tunnel-swift-$arch" -Xswiftc -file-prefix-map -Xswiftc "$repo=/src/clearline" -Xswiftc -file-prefix-map -Xswiftc "$HOME=/home/build" -Xswiftc -debug-prefix-map -Xswiftc "$repo=/src/clearline" -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$tunnel_info" > "$cache/tunnel-build-$arch.log" 2>&1 || { tail -60 "$cache/tunnel-build-$arch.log" >&2; exit 1; }
   tunnel_bin="$(swift build -c release --triple "$arch-apple-macosx13.0" --scratch-path "$cache/tunnel-swift-$arch" --show-bin-path)"
   cp "$tunnel_bin/ClearlineTunnelAgent" "$cache/tunnel-agent-$arch"
 done
-app="$out/Clearline.app"
+app="$out/去美国.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
-lipo -create "$cache/ui-arm64" "$cache/ui-x86_64" -output "$app/Contents/MacOS/Clearline"
+lipo -create "$cache/ui-arm64" "$cache/ui-x86_64" -output "$app/Contents/MacOS/去美国"
 lipo -create "$cache/agent-arm64" "$cache/agent-x86_64" -output "$app/Contents/Helpers/ClearlineNetworkAgent"
+lipo -create "$cache/update-arm64" "$cache/update-x86_64" -output "$app/Contents/Helpers/ClearlineUpdateAgent"
+strip -S "$app/Contents/Helpers/ClearlineUpdateAgent"
+codesign --force --identifier org.clearline.update-agent --sign - "$app/Contents/Helpers/ClearlineUpdateAgent"
 cp "$cache/core-universal" "$app/Contents/Helpers/clearline-core"
 lipo -create "$cache/tunnel-agent-arm64" "$cache/tunnel-agent-x86_64" -output "$app/Contents/Helpers/ClearlineTunnelAgent"
 # Swift's linker debug map still contains object-file paths after prefix maps.
-strip -S "$app/Contents/MacOS/Clearline" "$app/Contents/Helpers/ClearlineNetworkAgent" "$app/Contents/Helpers/ClearlineTunnelAgent"
+strip -S "$app/Contents/MacOS/去美国" "$app/Contents/Helpers/ClearlineNetworkAgent" "$app/Contents/Helpers/ClearlineTunnelAgent"
 cp Resources/Info.plist "$app/Contents/Info.plist"
+for language in en zh-Hans; do
+  mkdir -p "$app/Contents/Resources/$language.lproj"
+  cp Resources/InfoPlist.strings "$app/Contents/Resources/$language.lproj/"
+done
 rm -f "$app/Contents/Library/LaunchDaemons/org.clearline.tunnel.plist"
 swift scripts/make-icon.swift "$cache/icon.png"
 mkdir -p "$cache/AppIcon.iconset"
@@ -80,14 +93,14 @@ cp "$tunnel_info" "$payload/Library/PrivilegedHelperTools/org.clearline.tunnel.v
 cp Resources/org.clearline.tunnel.plist "$payload/Library/LaunchDaemons/"
 chmod 755 "$payload/Library/PrivilegedHelperTools/org.clearline.tunnel"
 chmod 644 "$payload/Library/PrivilegedHelperTools/org.clearline.tunnel.version.plist" "$payload/Library/LaunchDaemons/org.clearline.tunnel.plist"
-pkgbuild --root "$payload" --ownership recommended --scripts scripts/tunnel-installer --identifier org.clearline.tunnel.pkg --version 0.3.0.22 "$app/Contents/Resources/ClearlineSystemTunnel.pkg" >/dev/null
+pkgbuild --root "$payload" --ownership recommended --scripts scripts/tunnel-installer --identifier org.clearline.tunnel.pkg --version 0.3.0.30 "$app/Contents/Resources/ClearlineSystemTunnel.pkg" >/dev/null
 rm -rf "$payload"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 installer_parts="$(mktemp -d "$cache/installer-parts.XXXXXX")"
 app_payload="$(mktemp -d "$cache/application-payload.XXXXXX")"
 mkdir -p "$app_payload/Applications" "$installer_parts/scripts"
-ditto "$app" "$app_payload/Applications/Clearline.app"
+ditto "$app" "$app_payload/Applications/去美国.app"
 cp scripts/app-installer/preinstall "$installer_parts/scripts/preinstall"
 cp scripts/tunnel-installer/preinstall "$installer_parts/scripts/network-preinstall"
 cp scripts/tunnel-installer/postinstall "$installer_parts/scripts/postinstall"
@@ -100,7 +113,7 @@ for component in components:
     component['BundleIsRelocatable'] = False
 with open(sys.argv[1], 'wb') as f: plistlib.dump(components, f)
 PYCOMP
-pkgbuild --root "$app_payload" --component-plist "$installer_parts/components.plist" --ownership recommended --scripts "$installer_parts/scripts" --identifier org.clearline.client.pkg --version 0.3.0.22 "$installer_parts/ClearlineApplication.pkg" >/dev/null
+pkgbuild --root "$app_payload" --component-plist "$installer_parts/components.plist" --ownership recommended --scripts "$installer_parts/scripts" --identifier org.clearline.client.pkg --version 0.3.0.30 "$installer_parts/ClearlineApplication.pkg" >/dev/null
 cp "$app/Contents/Resources/ClearlineSystemTunnel.pkg" "$installer_parts/"
 productbuild --synthesize --product Resources/InstallerRequirements.plist --package "$installer_parts/ClearlineApplication.pkg" --package "$installer_parts/ClearlineSystemTunnel.pkg" "$installer_parts/distribution.xml" >/dev/null
 python3 - "$installer_parts/distribution.xml" <<'PYTITLE'
@@ -108,12 +121,16 @@ import sys, xml.etree.ElementTree as ET
 tree = ET.parse(sys.argv[1])
 title = tree.getroot().find('title')
 if title is None: title = ET.SubElement(tree.getroot(), 'title')
-title.text = 'Clearline'
+title.text = '去美国'
+# Ask Installer to close the running client before preinstall touches the tunnel.
+# Keep the independent process and live-client checks for command-line installs.
+ref = ET.SubElement(tree.getroot(), 'pkg-ref', id='org.clearline.client.pkg')
+ET.SubElement(ET.SubElement(ref, 'must-close'), 'app', id='org.clearline.client')
 tree.write(sys.argv[1], encoding='utf-8', xml_declaration=True)
 PYTITLE
-productbuild --distribution "$installer_parts/distribution.xml" --package-path "$installer_parts" "$out/Clearline-macOS-installer.pkg" >/dev/null
+productbuild --distribution "$installer_parts/distribution.xml" --package-path "$installer_parts" "$out/去美国-macOS-installer.pkg" >/dev/null
 rm -rf "$app_payload" "$installer_parts"
-python3 - "$app" "$out/Clearline-macOS-universal.zip" <<'PYZIP'
+python3 - "$app" "$out/去美国-macOS-universal.zip" <<'PYZIP'
 import sys, zipfile
 from pathlib import Path
 app = Path(sys.argv[1])

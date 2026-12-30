@@ -16,6 +16,7 @@ type RoutingPolicy struct {
 	Mode            string
 	Domains, Bypass []string
 	exceptions      *systemExceptions
+	region          *regionRules
 }
 
 func normalizeDomains(values []string) ([]string, error) {
@@ -53,7 +54,16 @@ func NewRoutingPolicy(mode string, domains, bypass []string) (RoutingPolicy, err
 			return p, err
 		}
 		p.exceptions = rules
-		return p, nil
+		data, err := domainFiles.ReadFile("ai-domains.txt")
+		if err != nil {
+			return p, err
+		}
+		p.Domains, err = normalizeDomains(append(strings.Fields(string(data)), domains...))
+		if err != nil {
+			return p, err
+		}
+		p.region, err = loadRegion()
+		return p, err
 	}
 	if mode != "ai" && mode != "claude" && mode != "smart" && mode != "all" {
 		return p, errors.New("未知分流模式")
@@ -84,12 +94,9 @@ func matchesDomain(host string, domains []string) bool {
 	return false
 }
 func (p RoutingPolicy) Route(host string) string {
-	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	host = canonicalHost(host)
 	if p.Mode == "full" {
-		if p.exceptions != nil && p.exceptions.match(host) {
-			return "direct"
-		}
-		return "tunnel"
+		return p.fullRoute(host)
 	}
 	if p.Mode == "all" {
 		return "tunnel"

@@ -9,7 +9,7 @@ import Combine
     @Published var profiles: [Profile] = []
     // The client has one routing policy. Ignore legacy defaults, including on retry.
     static let routingMode = "full"
-    let protectionNote = "全局代理已开启，白名单和内网直连"
+    let protectionNote = "中国大陆IP、白名单和内网直连。其他流量及受保护的AI服务走隧道。"
     private let readExceptions: () throws -> [String]
     @Published var needsTunnelApproval = false
     @Published private(set) var packetTunnelActive = false
@@ -83,8 +83,7 @@ import Combine
     @Published var latency: Int?
     @Published var connectMs: Int?
     @Published var httpPort: Int?
-    @Published var upload: Int64 = 0
-    @Published var download: Int64 = 0
+    @Published var traffic = Traffic()
     // The local status file gets aggregate high-water and overload counters only.
     private var flowCounts: [String: Int]?
     private func recordFlows(_ values: [String: Any]) {
@@ -262,6 +261,7 @@ import Combine
     private var backoff = ReconnectBackoff()
     private var lastFailureRetryable = true
     private var preferredProfileID: String?
+    private var pendingResume: UpdateHandoff?
     private var waitingForNetwork = false
     private var coreSupportsRetention = false
     private var transportReady = false
@@ -292,6 +292,11 @@ import Combine
     private var preflightID: UUID?
 
     var selected: Profile? { profiles.first { $0.kind == "hysteria2" } ?? profiles.first }
+    // A transport retry may select a backup. Keep the next connection's selection unchanged.
+    var displayedProfile: Profile? {
+        guard connected, let id = preferredProfileID else { return selected }
+        return profiles.first { $0.id == id } ?? selected
+    }
     var statusTitle: String {
         if checkingPreflight { return "检查本机网络" }
         if loadingProfiles { return "读取配置中" }
@@ -300,7 +305,10 @@ import Combine
         return state == .idle ? "未连接" : state.rawValue
     }
     var primaryActionTitle: String {
-        if connected || busy { return "断开连接" }
+        if loadingProfiles { return "正在加载" }
+        if state == .disconnecting { return "正在断开" }
+        if busy { return "取消连接" }
+        if connected { return "断开连接" }
         if storageError { return "解锁配置" }
         if profiles.isEmpty { return "设置连接" }
         return "连接"
@@ -332,7 +340,8 @@ import Combine
     private var hasTunnelRecoveryRecord: Bool { tunnelRecoveryPending() }
     var recoveryNeeded: Bool { (FileManager.default.fileExists(atPath: backupURL.path) || hasTunnelRecoveryRecord) && !connected }
 
-    init(configurationLoader: @escaping (Bool) throws -> [Profile] = { try KeychainStore.load(interactionAllowed: $0) },
+    init(relaunch: UpdateHandoff? = nil,
+         configurationLoader: @escaping (Bool) throws -> [Profile] = { try KeychainStore.load(interactionAllowed: $0) },
          coreExecutable: URL = CoreRPC.coreURL,
          agentExecutable: URL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ClearlineNetworkAgent"),
          recoveryFile: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Clearline/network-restore.plist"),
@@ -354,7 +363,8 @@ import Combine
         self.profileValidator = validateProfile ?? { profile in _ = try await CoreRPC.call("validate", ["profile": CoreRPC.dictionary(profile)]) }
         self.configurationLoader = configurationLoader; self.coreExecutable = coreExecutable; self.agentExecutable = agentExecutable
         self.recoveryFile = recoveryFile; self.reconnectPause = reconnectPause; self.connectionCheckPause = connectionCheckPause
-        reloadProfiles()
+        pendingResume = relaunch?.reconnect == true ? relaunch : nil
+        reloadProfiles(interactionAllowed: pendingResume != nil)
         statusObserver = objectWillChange.sink { [weak self] _ in
             guard let self, !self.statusUpdatePending else { return }
             self.statusUpdatePending = true
@@ -422,7 +432,21 @@ import Combine
                 storageError = true; message = "需要允许钥匙串访问。点击“解锁我的连接”后，在系统窗口中确认。"
             }
             loadingProfiles = false
+            if !storageError { resumeAfterUpdateIfNeeded() }
         }
+    }
+
+    private func resumeAfterUpdateIfNeeded() {
+        guard let ticket = pendingResume else { return }
+        pendingResume = nil
+        guard !connected, !busy, !diagnosticRunning, !showNetworkCheck else { return }
+        guard let id = ticket.resumeID(in: profiles.map(\.id)) else {
+            statusNote = "无法确认更新前的连接，请手动连接。"
+            return
+        }
+        preferredProfileID = id
+        verifyAfterSetup = true
+        connect(resuming: id)
     }
 
     func log(_ text: String) {
@@ -430,8 +454,10 @@ import Combine
         if activity.count > 40 { activity.removeLast() }
     }
     func toggle() { if connected || busy { disconnect() } else if storageError { reloadProfiles(interactionAllowed: true) } else if profiles.isEmpty { showImport = true } else { connect() } }
-    func connect() {
-        guard !connected, !busy, !diagnosticRunning, let profile = selected else { return }
+    func connect() { connect(resuming: nil) }
+    private func connect(resuming idToRestore: String?) {
+        let requested = idToRestore.flatMap { id in profiles.first { $0.id == id } } ?? selected
+        guard !connected, !busy, !diagnosticRunning, let profile = requested else { return }
         let id = UUID(); preflightID = id; checkingPreflight = true; showNetworkCheck = false
         let shadowrocket = NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == "com.liguangming.Shadowrocket" }
         preflightTask = Task {
@@ -439,12 +465,11 @@ import Combine
             guard !Task.isCancelled, preflightID == id else { return }
             checkingPreflight = false; preflightID = nil; networkPreflight = report
             if report.requiresAcknowledgement { showNetworkCheck = true; return }
-            startConnection()
+            startConnection(profile)
         }
     }
     func cancelNetworkCheck() { showNetworkCheck = false; networkPreflight = nil }
-    private func startConnection() {
-        guard let profile = selected else { return }
+    private func startConnection(_ profile: Profile) {
         guard prepareSystemTunnel() else { return }
         wantsConnection = true; backoff.reset(); waitingForNetwork = false
         session = UUID(); let token = session
@@ -475,7 +500,7 @@ import Combine
         session = UUID(); let token = session
         state = backoff.attempts > 0 ? .reconnecting : .connecting; message = "正在验证加密连接…"
         lastFailureRetryable = true; statusNote = nil; waitingForNetwork = false
-        latency = nil; connectedAt = nil; upload = 0; download = 0; flowCounts = nil
+        latency = nil; connectedAt = nil; traffic = Traffic(); flowCounts = nil
         let child = JSONChild(executable: coreExecutable, arguments: ["run"])
         core = child
         child.onEvent = { [weak self] event in guard let self, self.session == token else { return }; self.coreEvent(event, token: token) }
@@ -509,7 +534,7 @@ import Combine
             let retained = event["proxyRetained"] as? Bool == true
             if retained || value == "recovering" || value == "offline" {
                 connectTimeout?.cancel(); transportReady = false; latency = nil
-                clearExitVerification(); clearSpeedTest()
+                clearExitVerification(); clearSpeedTest(); traffic = Traffic()
                 state = .reconnecting; proxyRetainedDuringRecovery = proxyApplied
                 if connectionProgress?.endedAt != nil || connectionProgress?.kind != .reconnect { startProgress(.reconnect, phase: phase) } else { advanceProgress(phase) }
             }
@@ -543,8 +568,9 @@ import Combine
         case "exitVerification": receiveExitVerification(event)
         case "stats":
             if let flows = event["flows"] as? [String: Any] { recordFlows(flows) }
-            upload = (event["uploadBytes"] as? NSNumber)?.int64Value ?? 0
-            download = (event["downloadBytes"] as? NSNumber)?.int64Value ?? 0
+            if connected, let up = event["uploadBytes"] as? NSNumber, let down = event["downloadBytes"] as? NSNumber {
+                traffic.sample(time: operationNow, down: down.int64Value, up: up.int64Value)
+            }
         case "health":
             if event["ok"] as? Bool == true { latency = event["latencyMs"] as? Int; lastHealthAt = Date(); statusNote = nil; message = protectionNote }
             else { latency = nil; statusNote = "网络检查未响应，正在复查"; message = "连接响应异常，正在检查…"; log("健康检查暂未通过") }
@@ -593,6 +619,7 @@ import Combine
         return restored
     }
     private func performCleanup() async -> Bool {
+        traffic = Traffic()
         clearExitVerification(); clearSpeedTest()
         if agent?.process.isRunning == false { agent = nil }
         // Keep the tunnel alive until the system proxy is restored.
@@ -635,6 +662,7 @@ import Combine
         return true
     }
     func disconnect() {
+        pendingResume = nil
         if diagnosticRunning { stopTunnelDiagnostic() }
         preflightTask?.cancel(); preflightID = nil; checkingPreflight = false; showNetworkCheck = false
         wantsConnection = false; waitingForNetwork = false; networkCheckTask?.cancel(); retryTask?.cancel(); connectTimeout?.cancel(); session = UUID(); state = .disconnecting
@@ -736,19 +764,30 @@ import Combine
     }
 
     func installUpdate(_ update: ReleaseUpdate, file: URL,
+                       arm: (UpdateHandoff) throws -> () -> Void = UpdateRelaunch.arm,
                        open: @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) },
                        terminate: @MainActor () -> Void = { NSApp.terminate(nil) }) async throws {
         // Fail before touching the live connection if the cache was changed or evicted.
         try await ReleaseClient.recheck(update, file: file)
         guard !busy, !diagnosticRunning else { throw UpdateError.busy }
-        guard await prepareToQuit() else { throw UpdateError.restore }
-        defer { if state == .disconnecting { state = .idle } }
-        try await ReleaseClient.recheck(update, file: file)
-        guard open(file) else { throw UpdateError.installer }
+        let ticket = UpdateHandoff(target: update.build, reconnect: connected, profileID: displayedProfile?.id)
+        let cancel: () -> Void
+        do { cancel = try arm(ticket) } catch { throw UpdateError.relaunch }
+        guard await prepareToQuit() else { cancel(); throw UpdateError.restore }
+        do {
+            try await ReleaseClient.recheck(update, file: file)
+            guard open(file) else { throw UpdateError.installer }
+        } catch {
+            cancel()
+            state = .idle
+            if ticket.reconnect { pendingResume = ticket; resumeAfterUpdateIfNeeded() }
+            throw error
+        }
         terminate()
     }
 
     private func prepareToQuit() async -> Bool {
+        pendingResume = nil
         if diagnosticRunning { stopTunnelDiagnostic() }
         preflightTask?.cancel(); preflightID = nil
         wantsConnection = false; waitingForNetwork = false; networkCheckTask?.cancel(); retryTask?.cancel(); connectTimeout?.cancel(); session = UUID()

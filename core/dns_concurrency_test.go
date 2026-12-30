@@ -20,6 +20,18 @@ type gatedDNSTunnel struct {
 	active, peak int
 }
 
+// Count open client requests, not the server goroutine's lifetime. A
+// net.Pipe reader can consume a reply and begin the next request before
+// the writer is scheduled to return from Write.
+type countedDNSConn struct {
+	net.Conn
+	release func()
+}
+
+func (c countedDNSConn) Close() error {
+	c.release()
+	return c.Conn.Close()
+}
 func (t *gatedDNSTunnel) Close() {}
 func (t *gatedDNSTunnel) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
@@ -41,14 +53,7 @@ func (t *gatedDNSTunnel) DialContext(ctx context.Context, network, address strin
 		if message.Unpack(query) != nil || len(message.Questions) != 1 {
 			return
 		}
-		t.mu.Lock()
-		t.active++
-		t.peak = max(t.peak, t.active)
-		t.mu.Unlock()
 		defer func() {
-			t.mu.Lock()
-			t.active--
-			t.mu.Unlock()
 			if t.finished != nil {
 				t.finished <- struct{}{}
 			}
@@ -70,7 +75,15 @@ func (t *gatedDNSTunnel) DialContext(ctx context.Context, network, address strin
 		reply, _ := message.Pack()
 		_ = writeDatagram(b, reply)
 	}()
-	return a, nil
+	t.mu.Lock()
+	t.active++
+	t.peak = max(t.peak, t.active)
+	t.mu.Unlock()
+	return countedDNSConn{a, sync.OnceFunc(func() {
+		t.mu.Lock()
+		t.active--
+		t.mu.Unlock()
+	})}, nil
 }
 func dnsConcurrencyQuery(t *testing.T, name string, id uint16) []byte {
 	t.Helper()

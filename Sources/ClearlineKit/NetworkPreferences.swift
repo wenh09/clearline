@@ -110,7 +110,7 @@ public final class NetworkPreferences {
             // replace an authenticated proxy whose credentials we cannot restore.
             for getter in ["-getwebproxy", "-getsecurewebproxy", "-getsocksfirewallproxy"] {
                 let info = try Self.command([getter, service.name])
-                if info.contains("Authenticated Proxy Enabled: 1") { throw NetworkFailure.preferences("现有网络使用认证代理，轻连已保留该配置。请先在系统设置中另存或切换网络服务。") }
+                if info.contains("Authenticated Proxy Enabled: 1") { throw NetworkFailure.preferences("现有网络使用认证代理，「去美国」已保留该配置。请先在系统设置中另存或切换网络服务。") }
             }
             snapshots[service.id] = ["name": service.name, "before": service.config, "installed": settings]
         }

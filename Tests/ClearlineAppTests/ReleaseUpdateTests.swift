@@ -54,6 +54,7 @@ final class ReleaseUpdateTests: XCTestCase {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: dir) }
+        XCTAssertEqual(update.filename, "去美国-第100版.pkg")
         let file = dir.appendingPathComponent(update.filename)
         try Data("abc".utf8).write(to: file)
         let cached = try await ReleaseClient.download(update, cache: dir)

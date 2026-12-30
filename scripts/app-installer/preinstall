@@ -1,7 +1,27 @@
 #!/bin/sh
 set -eu
-if /usr/bin/pgrep -x Clearline >/dev/null; then
-    echo '请先退出正在运行的 Clearline，再安装更新。' >&2
+if /usr/bin/pgrep -x Clearline >/dev/null || /usr/bin/pgrep -x '去美国' >/dev/null; then
+    echo '请先退出正在运行的「去美国」，再安装更新。' >&2
     exit 1
 fi
-exec "$(dirname "$0")/network-preinstall" "$@"
+# Migrate only our own previous app. Keep its signed bundle intact until
+# Installer replaces it, and never merge two independent installations.
+apps="${3:-/}"
+apps="${apps%/}/Applications"
+old="$apps/Clearline.app"
+new="$apps/去美国.app"
+for app in "$old" "$new"; do
+    if [ -L "$app" ] || { [ -e "$app" ] && [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null || true)" != org.clearline.client ]; }; then
+        echo '安装位置已被其他应用或链接占用，请先核对。' >&2
+        exit 1
+    fi
+done
+if [ -e "$old" ] && [ -e "$new" ]; then
+    echo '发现两个版本，请先确认应用程序目录中要保留的版本。' >&2
+    exit 1
+fi
+"$(dirname "$0")/network-preinstall" "$@"
+if [ -d "$old" ]; then
+    /bin/mv -n "$old" "$new"
+    [ ! -e "$old" ] && [ -d "$new" ] || exit 1
+fi

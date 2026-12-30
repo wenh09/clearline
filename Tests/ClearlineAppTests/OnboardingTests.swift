@@ -128,6 +128,69 @@ import SwiftUI
         account.accept(["event": "cloudAuthorize", "url": "https://cloud.digitalocean.com/v1/oauth/authorize?state=fixture", "expires": Date().addingTimeInterval(120).timeIntervalSince1970])
         try render(ConnectionSetupView(model: account).environmentObject(app), name: "authorization", width: 480, height: 640)
     }
+    func testDashboardRendersOfflineAndOnlineWithoutSystemAccess() throws {
+        let model = AppModel(configurationLoader: { _ in [] }, monitorSystemEvents: false,
+                             assistantStatus: AssistantStatusStore(), tunnelRecoveryPending: { false })
+        model.loadingProfiles = false
+        func capture(_ name: String, _ scheme: ColorScheme = .light) throws {
+            let view = Dashboard().environmentObject(model).environment(\.colorScheme, scheme).environment(\.displayScale, 2)
+            let size = NSHostingView(rootView: view).fittingSize
+            XCTAssertEqual(size.width, Dashboard.width, accuracy: 1)
+            XCTAssertLessThan(size.height, 380)
+            XCTAssertGreaterThan(size.height, 150)
+            if name == "idle" { XCTAssertLessThan(size.height, 220) }
+            if name == "connected" { XCTAssertGreaterThan(size.height, 280) }
+            try render(view, name: name, width: size.width, height: size.height)
+        }
+        try capture("setup")
+        model.profiles = [Profile(name: "旧金山", kind: "hysteria2", config: "fixture")]
+        try capture("idle")
+        model.state = .connected
+        model.connectedAt = Date().addingTimeInterval(-3712)
+        model.latency = 218
+        try capture("sampling")
+        var down: Int64 = 0
+        var up: Int64 = 0
+        for tick in 0...60 {
+            let x = Double(tick)
+            let spike = [8, 18, 21, 37, 39, 52, 58].map { exp(-pow(x - Double($0), 2) / 4) }.reduce(0, +)
+            down += Int64(230_000 + 2_600_000 * spike + 360_000 * (1 + sin(x * 2.4)))
+            up += Int64(190_000 + 1_300_000 * pow(max(0, sin(x * 0.52)), 5))
+            model.traffic.sample(time: x, down: down, up: up)
+        }
+        try capture("connected")
+        try capture("night", .dark)
+        model.state = .reconnecting
+        model.connectionProgress = .init(kind: .reconnect, phase: .waiting, now: ProcessInfo.processInfo.systemUptime)
+        model.retryUntil = ProcessInfo.processInfo.systemUptime + 5
+        try capture("retry")
+        model.state = .failed
+        model.profiles[0].name = String(repeating: "长名称", count: 15)
+        model.message = "握手未完成，服务器入口仍经过其他 VPN。请为入口设置直连后重新检查。"
+        try capture("failure")
+    }
+
+    func testTrafficRatesRespectElapsedTimeAndCounterResets() {
+        var traffic = Traffic()
+        traffic.sample(time: 0, down: 6000, up: 200)
+        XCTAssertTrue(traffic.rates.isEmpty)
+        traffic.sample(time: 2, down: 7000, up: 500)
+        XCTAssertEqual(traffic.rates.last, Traffic.Rate(down: 500, up: 150))
+        traffic.sample(time: 3, down: 100, up: 100)
+        XCTAssertTrue(traffic.rates.isEmpty)
+        for tick in 4...120 {
+            traffic.sample(time: Double(tick), down: 1000, up: 200)
+        }
+        XCTAssertEqual(traffic.rates.count, 60)
+        traffic.sample(time: 130, down: 10000, up: 200)
+        XCTAssertTrue(traffic.rates.isEmpty)
+    }
+
+    func testDurationDoesNotWrapAfterOneDay() {
+        XCTAssertEqual(Dashboard.duration(-1), "00:00:00")
+        XCTAssertEqual(Dashboard.duration(90061), "25:01:01")
+    }
+
     private func render<V: View>(_ view: V, name: String, width: CGFloat, height: CGFloat) throws {
         let host = NSHostingView(rootView: view)
         host.frame = NSRect(x: 0, y: 0, width: width, height: height); host.layoutSubtreeIfNeeded()

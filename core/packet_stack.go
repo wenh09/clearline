@@ -248,7 +248,11 @@ func dnsThroughServers(ctx context.Context, t Tunnel, query []byte, servers []st
 			networks = []string{"udp", "tcp"}
 		}
 		for _, network := range networks {
-			attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
+			timeout := 5 * time.Second
+			if len(local) > 0 && local[0] {
+				timeout = 1200 * time.Millisecond
+			}
+			attempt, cancel := context.WithTimeout(ctx, timeout)
 			c, e := t.DialContext(attempt, network, server)
 			if e != nil {
 				cancel()
@@ -381,9 +385,14 @@ func (p *packetStack) serveUDPDNS(c net.Conn) {
 	slots := make(chan struct{}, maxDNSQueriesPerSocket)
 	buf := make([]byte, 65535)
 	for {
-		c.SetReadDeadline(time.Now().Add(30 * time.Second))
+		// A fresh source port per lookup can otherwise occupy all 128
+		// sockets for 30 seconds, even with zero outstanding queries.
+		c.SetReadDeadline(time.Now().Add(2 * time.Second))
 		n, err := c.Read(buf)
 		if err != nil {
+			if e, ok := err.(net.Error); ok && e.Timeout() && ctx.Err() == nil && len(slots) > 0 {
+				continue // The query itself still has its own deadline.
+			}
 			return
 		}
 		select {
@@ -412,6 +421,7 @@ func (p *packetStack) serveUDPDNS(c net.Conn) {
 			if ctx.Err() != nil {
 				return
 			}
+			c.SetWriteDeadline(time.Now().Add(2 * time.Second))
 			if _, err = c.Write(reply); err != nil {
 				cancel()
 				c.Close()

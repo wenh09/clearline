@@ -5,12 +5,34 @@ let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: size, pixelsHigh: 
 NSGraphicsContext.saveGraphicsState()
 NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
 let bg = NSBezierPath(roundedRect: NSRect(x: 60, y: 60, width: 904, height: 904), xRadius: 205, yRadius: 205)
-NSGradient(starting: NSColor(calibratedRed: 0.08, green: 0.65, blue: 0.55, alpha: 1), ending: NSColor(calibratedRed: 0.02, green: 0.32, blue: 0.32, alpha: 1))!.draw(in: bg, angle: -60)
-let ring = NSBezierPath(ovalIn: NSRect(x: 260, y: 260, width: 504, height: 504))
-NSColor.white.withAlphaComponent(0.17).setStroke(); ring.lineWidth = 2; ring.stroke()
-let path = NSBezierPath()
-path.move(to: NSPoint(x: 305, y: 402)); path.curve(to: NSPoint(x: 515, y: 622), controlPoint1: NSPoint(x: 415, y: 402), controlPoint2: NSPoint(x: 405, y: 622)); path.curve(to: NSPoint(x: 725, y: 402), controlPoint1: NSPoint(x: 625, y: 622), controlPoint2: NSPoint(x: 615, y: 402))
-path.lineWidth = 53; path.lineCapStyle = .round; NSColor.white.setStroke(); path.stroke()
-NSColor.white.setFill(); NSBezierPath(ovalIn: NSRect(x: 485, y: 357, width: 60, height: 60)).fill()
+func rgb(_ value: Int) -> NSColor {
+    NSColor(srgbRed: CGFloat((value >> 16) & 255) / 255,
+            green: CGFloat((value >> 8) & 255) / 255,
+            blue: CGFloat(value & 255) / 255, alpha: 1)
+}
+
+func shape(_ points: [(CGFloat, CGFloat)], _ color: Int) {
+    let path = NSBezierPath()
+    for (index, point) in points.enumerated() {
+        let position = NSPoint(x: point.0, y: point.1)
+        if index == 0 { path.move(to: position) } else { path.line(to: position) }
+    }
+    path.close()
+    rgb(color).setFill()
+    path.fill()
+}
+
+bg.addClip()
+rgb(0x0b0e10).setFill()
+bg.fill()
+// Two cut chevrons share the silhouette used in the title bar.
+for x: CGFloat in [227, 471] {
+    shape([(x, 748), (x + 146, 748), (x + 338, 512),
+           (x + 146, 276), (x, 276), (x + 192, 512)], 0x67ff9f)
+}
+for (x, y, width) in [(174, 617, 119), (225, 491, 125), (146, 365, 147)] {
+    rgb(0x67ff9f).setFill()
+    NSBezierPath(rect: NSRect(x: x, y: y, width: width, height: 42)).fill()
+}
 NSGraphicsContext.restoreGraphicsState()
 try rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: destination))

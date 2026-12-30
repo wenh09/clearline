@@ -89,6 +89,9 @@ func runSession(parent context.Context, r Request, input *bufio.Reader, output f
 	var direct Tunnel
 	if routing != nil {
 		direct = routing.direct
+		if policy.Mode == "full" {
+			direct = localProxyPath{routing: routing, tunnel: retained}
+		}
 	}
 	p, err := newProxy(retained, policy, func(host, route string) {
 		if r.AuditRoutes {
@@ -289,6 +292,13 @@ func runSession(parent context.Context, r Request, input *bufio.Reader, output f
 				if e != nil {
 					return e
 				}
+				if routing != nil && policy.Mode == "full" {
+					// A new transport may have a different egress. A late check
+					// on the old worker cannot publish into the new session.
+					family := new(exitFamily)
+					routing.family.Store(family)
+					go family.check(tunnel.ctx, tunnel)
+				}
 				retained.set(tunnel)
 				if r.PacketTunnel && packets == nil {
 					output(map[string]any{"event": "progress", "stage": "applying"})
@@ -325,6 +335,7 @@ func runSession(parent context.Context, r Request, input *bufio.Reader, output f
 		case command := <-commands:
 			switch command.Action {
 			case "network":
+				routing.networkChanged()
 				if command.Available == nil {
 					continue
 				}
@@ -361,6 +372,9 @@ func runSession(parent context.Context, r Request, input *bufio.Reader, output f
 					}
 				}
 			case "check":
+				if command.Reason == "network" || command.Reason == "wake" {
+					routing.networkChanged()
+				}
 				if worker != nil && worker.ready {
 					_ = worker.send(command)
 				} else if online && worker != nil && everReady && command.Reason == "network" {

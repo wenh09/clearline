@@ -1,0 +1,54 @@
+import AppKit
+import Foundation
+import XCTest
+@testable import Clearline
+
+final class LocalUpdateTests: XCTestCase {
+    func testCompatibilityRejectsMissingOrMismatchedComponentsAndDowngrades() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let app = dir.appendingPathComponent("ClearlineApplication.pkg")
+        let tunnel = dir.appendingPathComponent("ClearlineSystemTunnel.pkg")
+        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: tunnel, withIntermediateDirectories: true)
+        let xml = """
+        <installer-gui-script>
+         <pkg-ref id="org.clearline.client.pkg">
+          <bundle-version><bundle CFBundleVersion="100" CFBundleShortVersionString="0.3.0" id="org.clearline.client" path="Applications/去美国.app"/></bundle-version>
+         </pkg-ref>
+         <pkg-ref id="org.clearline.client.pkg" version="0.3.0.100">#ClearlineApplication.pkg</pkg-ref>
+         <pkg-ref id="org.clearline.tunnel.pkg" version="0.3.0.100">#ClearlineSystemTunnel.pkg</pkg-ref>
+        </installer-gui-script>
+        """
+        let distribution = dir.appendingPathComponent("Distribution")
+        try Data(xml.utf8).write(to: distribution)
+        try Data(#"<pkg-info identifier="org.clearline.client.pkg" version="0.3.0.100"/>"#.utf8).write(to: app.appendingPathComponent("PackageInfo"))
+        XCTAssertThrowsError(try LocalUpdate.version(in: dir, current: 99))
+        let info = tunnel.appendingPathComponent("PackageInfo")
+        try Data(#"<pkg-info identifier="org.clearline.tunnel.pkg" version="0.3.0.99"/>"#.utf8).write(to: info)
+        XCTAssertThrowsError(try LocalUpdate.version(in: dir, current: 99))
+        try Data(#"<pkg-info identifier="org.clearline.tunnel.pkg" version="0.3.0.100"/>"#.utf8).write(to: info)
+        XCTAssertEqual(try LocalUpdate.version(in: dir, current: 99), 100)
+        XCTAssertThrowsError(try LocalUpdate.version(in: dir, current: 100))
+        XCTAssertThrowsError(try LocalUpdate.version(in: dir, current: 101))
+        try Data(xml.replacingOccurrences(of: "org.clearline.client", with: "org.example.other").utf8).write(to: distribution)
+        XCTAssertThrowsError(try LocalUpdate.version(in: dir, current: 99))
+    }
+
+    @MainActor func testWindowButtonsAreStandardControlsAndRestoreOnRemoval() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 240),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        let group = WindowControls.Controls(frame: NSRect(x: 0, y: 0, width: 58, height: 20))
+        let original = try XCTUnwrap(window.standardWindowButton(.closeButton))
+        let hidden = original.isHidden
+        window.contentView?.addSubview(group)
+        let buttons = group.subviews.compactMap { $0 as? NSButton }
+        XCTAssertEqual(buttons.map(\.action), [#selector(NSWindow.performClose(_:)), #selector(NSWindow.performMiniaturize(_:)), #selector(NSWindow.performZoom(_:))])
+        XCTAssertTrue(buttons.allSatisfy { $0.target === window && $0.isEnabled && !$0.isHidden && group.bounds.contains($0.frame) })
+        XCTAssertTrue(original.isHidden)
+        XCTAssertFalse(ClearlineAppDelegate().applicationShouldTerminateAfterLastWindowClosed(NSApp))
+        group.removeFromSuperview()
+        XCTAssertEqual(original.isHidden, hidden)
+    }
+}

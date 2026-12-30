@@ -24,7 +24,7 @@ func (r *packetRouting) inspectHTTPS(dst netip.AddrPort) bool {
 	}
 	e := r.policy.exceptions
 	ip := dst.Addr().Unmap()
-	return (len(e.hosts) > 0 || len(e.suffixes) > 0) && ip.IsGlobalUnicast() &&
+	return (len(e.hosts) > 0 || len(e.suffixes) > 0 || r.policy.region.domestic(ip)) && ip.IsGlobalUnicast() &&
 		!fakeIPv4.Contains(ip) && !fakeIPv6.Contains(ip) &&
 		!tunnelSubnet.Contains(ip) && !e.match(ip.String())
 }
@@ -67,7 +67,11 @@ func readServerName(local net.Conn) (string, io.Reader) {
 
 func (r *packetRouting) dialHTTPS(ctx context.Context, t Tunnel, local net.Conn, dst netip.AddrPort) (net.Conn, io.Reader, error) {
 	name, reader := readServerName(local)
-	if name != "" && r.policy.Route(name) == "direct" {
+	if name != "" && r.policy.forced(name) {
+		c, err := t.DialContext(ctx, "tcp", dst.String())
+		return c, reader, err
+	}
+	if name != "" && r.policy.exceptions.match(name) {
 		// Never exempt the original IP based on a client-supplied name.
 		// Only dial the allowlisted host's own address from the original DNS.
 		c, err := r.directMapped(ctx, name, dst.Addr().Unmap().Is6(), "tcp", "443")

@@ -53,7 +53,7 @@ import SwiftUI
                     }
                     if cloud.hasDeployment && cloud.intent == .existing && !cloud.saved {
                         Divider()
-                        Text("账号中有上次由轻连创建的部署记录，可继续检查，避免重复创建。").font(.caption).foregroundStyle(.secondary)
+                        Text("账号中有上次由「去美国」创建的部署记录，可继续检查，避免重复创建。").font(.caption).foregroundStyle(.secondary)
                         Button("检查上次部署") { cloud.command("resume") }.disabled(cloud.working || app.connected || app.busy)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 2)
@@ -79,7 +79,7 @@ import SwiftUI
             Picker("授权浏览器", selection: $cloud.browser) { ForEach(cloud.browsers) { Text($0.title).tag($0) } }
                 .disabled(cloud.working && !cloud.authorizationPending)
             if cloud.authorizationPending && cloud.authorizationPageReady {
-                Text("在浏览器中找到“Clearline for macOS”，确认应用权限。登录 DigitalOcean 控制台本身不会完成这一步。").font(.callout)
+                Text("在浏览器中确认「去美国」请求的权限。登录 DigitalOcean 控制台本身不会完成这一步。").font(.callout)
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     let seconds = max(0, Int((cloud.authorizationExpires ?? context.date).timeIntervalSince(context.date)))
                     Text(seconds > 0 ? "本次授权剩余 \(seconds / 60):\(String(format: "%02d", seconds % 60))" : "本次授权已过期，请重新授权")

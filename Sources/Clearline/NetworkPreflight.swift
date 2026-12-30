@@ -12,7 +12,7 @@ struct NetworkPreflight: Equatable {
         if serverUsesVPNRoute {
             return "这可能让 Hysteria 2 的 UDP 握手超时。先为服务器入口设置直连，或在准备好备用联网方式后断开其他 VPN，再重新检查。"
         }
-        return "连接成功后轻连会接管系统代理。若要停用原代理，建议先断开轻连、停用原代理，再重新连接轻连，让退出时恢复正确的网络设置。"
+        return "「去美国」使用系统隧道，会保留已有的系统代理设置。若原代理影响连接，请先将其停用，再重新检查。"
     }
 
     static func inspect(profile: Profile, ownHTTPPort: Int?, shadowrocket: Bool) async -> Self {

@@ -136,7 +136,7 @@ func readNetworkDNS(run func(string, ...string) (string, error), lookup func(str
 	if hasTunnelResolver(config) {
 		own = route("198.18.0.2")
 		if !strings.HasPrefix(own, "utun") {
-			return nil, errors.New("轻连 DNS 路由尚未就绪")
+			return nil, errors.New("「去美国」 DNS 路由尚未就绪")
 		}
 	}
 	paths := dnsPaths{}

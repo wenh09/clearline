@@ -43,7 +43,7 @@ func (p *Proxy) dial(ctx context.Context, address string) (net.Conn, error) {
 	route := p.policy.Route(host)
 	if p.direct != nil {
 		ip, _ := netip.ParseAddr(host)
-		if ip.Is6() || protectedDNSAddress(ip) || port == "853" {
+		if (p.policy.Mode != "full" && ip.Is6()) || protectedDNSAddress(ip.Unmap()) || port == "853" {
 			route = "tunnel"
 		}
 	}
