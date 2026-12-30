@@ -53,7 +53,8 @@ final class ClearlineAppDelegate: NSObject, NSApplicationDelegate, ObservableObj
             MainView().environmentObject(model).signalWindow()
         }
         .windowResizability(.contentSize)
-        .windowStyle(.hiddenTitleBar)
+        .windowStyle(.titleBar)
+        .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             CommandGroup(after: .appInfo) {
                 UpdateMenuButton().environmentObject(model)
@@ -107,7 +108,6 @@ struct MainView: View {
     @Environment(\.openWindow) private var openWindow
     var body: some View {
         Dashboard()
-        .padding(.top, -20)
         .onAppear { appDelegate.openWindow = openWindow }
         .alert("更新未完成，已重新打开原版本。", isPresented: $failedUpdate) {
             Button("知道了", role: .cancel) {}

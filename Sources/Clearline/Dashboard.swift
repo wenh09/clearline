@@ -54,8 +54,6 @@ struct Dashboard: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header.frame(height: 48)
-            Divider()
             connection.padding(.vertical, 26)
             if model.connected { activity.padding(.bottom, 24) }
             if let result = resultText, !model.storageError {
@@ -70,29 +68,32 @@ struct Dashboard: View {
         }
         .padding(.horizontal, 24).frame(width: Self.width)
         .background { SignalBackground() }
+        .toolbar {
+            if #available(macOS 26, *) {
+                ToolbarItem(placement: .principal) { title }
+                    .sharedBackgroundVisibility(.hidden)
+            } else {
+                ToolbarItem(placement: .principal) { title }
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    model.isSpeedTesting ? model.stopSpeedTest() : model.startSpeedTest()
+                } label: {
+                    Label(model.isCancellingSpeed ? "停止中" : model.isSpeedTesting ? "停止" : "测速",
+                          systemImage: model.isSpeedTesting ? "stop.fill" : "speedometer")
+                        .labelStyle(.titleAndIcon)
+                }
+                .disabled(model.busy || model.isVerifyingExit || model.isCancellingSpeed || model.diagnosticRunning)
+                .help(model.connected ? "通过当前连接测速，最多下载 5 MB" : "测试本机网络，最多下载 5 MB")
+            }
+        }
     }
 
-    private var header: some View {
-        ZStack(alignment: .trailing) {
-            HStack(spacing: 5) {
-                SignalMark().fill(ink).frame(width: 21, height: 15).accessibilityHidden(true)
-                Text("去美国").font(.system(size: 14, weight: .semibold))
-            }.frame(maxWidth: .infinity)
-            WindowControls().frame(width: 58, height: 20)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Button {
-                model.isSpeedTesting ? model.stopSpeedTest() : model.startSpeedTest()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: model.isSpeedTesting ? "stop.fill" : "speedometer")
-                    Text(model.isCancellingSpeed ? "停止中" : model.isSpeedTesting ? "停止" : "测速")
-                }.font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
-                    .frame(height: 30).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(model.busy || model.isVerifyingExit || model.isCancellingSpeed || model.diagnosticRunning)
-            .help(model.connected ? "通过当前连接测速，最多下载 5 MB" : "测试本机网络，最多下载 5 MB")
-        }
+    private var title: some View {
+        HStack(spacing: 5) {
+            SignalMark().fill(ink).frame(width: 21, height: 15).accessibilityHidden(true)
+            Text("去美国").font(.headline)
+        }.fixedSize()
     }
 
     private var connection: some View {

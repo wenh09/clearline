@@ -136,10 +136,11 @@ import SwiftUI
             let view = Dashboard().environmentObject(model).environment(\.colorScheme, scheme).environment(\.displayScale, 2)
             let size = NSHostingView(rootView: view).fittingSize
             XCTAssertEqual(size.width, Dashboard.width, accuracy: 1)
-            XCTAssertLessThan(size.height, 380)
-            XCTAssertGreaterThan(size.height, 150)
-            if name == "idle" { XCTAssertLessThan(size.height, 220) }
-            if name == "connected" { XCTAssertGreaterThan(size.height, 280) }
+            // The system toolbar lives outside the hosted dashboard content.
+            XCTAssertLessThan(size.height, 332)
+            XCTAssertGreaterThan(size.height, 102)
+            if name == "idle" { XCTAssertLessThan(size.height, 172) }
+            if name == "connected" { XCTAssertGreaterThan(size.height, 232) }
             try render(view, name: name, width: size.width, height: size.height)
         }
         try capture("setup")

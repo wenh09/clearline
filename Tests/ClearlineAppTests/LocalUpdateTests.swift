@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import Foundation
 import XCTest
 @testable import Clearline
@@ -48,20 +49,22 @@ final class LocalUpdateTests: XCTestCase {
         XCTAssertThrowsError(try LocalUpdate.version(in: dir, current: 99))
     }
 
-    @MainActor func testWindowButtonsAreStandardControlsAndRestoreOnRemoval() throws {
+    @MainActor func testDashboardKeepsNativeWindowControls() throws {
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 240),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        let group = WindowControls.Controls(frame: NSRect(x: 0, y: 0, width: 58, height: 20))
-        let original = try XCTUnwrap(window.standardWindowButton(.closeButton))
-        let hidden = original.isHidden
-        window.contentView?.addSubview(group)
-        let buttons = group.subviews.compactMap { $0 as? NSButton }
-        XCTAssertEqual(buttons.map(\.action), [#selector(NSWindow.performClose(_:)), #selector(NSWindow.performMiniaturize(_:)), #selector(NSWindow.performZoom(_:))])
-        XCTAssertTrue(buttons.allSatisfy { $0.target === window && $0.isEnabled && !$0.isHidden && group.bounds.contains($0.frame) })
-        XCTAssertTrue(original.isHidden)
+        let types: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+        let original = try types.map { try XCTUnwrap(window.standardWindowButton($0)) }
+        let model = AppModel(configurationLoader: { _ in [] }, monitorSystemEvents: false,
+                             assistantStatus: AssistantStatusStore(), tunnelRecoveryPending: { false })
+        let host = NSHostingView(rootView: Dashboard().environmentObject(model))
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        for (type, button) in zip(types, original) {
+            XCTAssertTrue(window.standardWindowButton(type) === button)
+            XCTAssertFalse(button.isHidden)
+            XCTAssertFalse(button.isDescendant(of: host))
+        }
         XCTAssertFalse(ClearlineAppDelegate().applicationShouldTerminateAfterLastWindowClosed(NSApp))
-        group.removeFromSuperview()
-        XCTAssertEqual(original.isHidden, hidden)
     }
 }
