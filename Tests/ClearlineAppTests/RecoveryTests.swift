@@ -105,7 +105,7 @@ import Darwin
         let file = folder.appendingPathComponent(update.filename)
         try Data("bad".utf8).write(to: file)
         do {
-            try await model.installUpdate(update, file: file, arm: { _, _, _ in XCTFail(); return {} })
+            try await model.installUpdate(update, file: file, arm: { _, _, _ in XCTFail(); throw UpdateError.relaunch })
             XCTFail("corrupt download accepted")
         } catch UpdateError.mismatch {}
         XCTAssertTrue(model.connected)
@@ -118,7 +118,7 @@ import Darwin
             XCTAssertEqual(url, file)
             XCTAssertEqual(digest, sha)
             armed = true
-            return { XCTFail("successful handoff cancelled") }
+            return PreparedUpdate(commit: { XCTAssertFalse(model.packetTunnelActive) }, cancel: { XCTFail("successful handoff cancelled") })
         })
         XCTAssertTrue(armed)
         XCTAssertFalse(model.showUpdates)
@@ -171,11 +171,20 @@ import Darwin
             XCTFail()
         } catch UpdateError.relaunch {}
         XCTAssertTrue(app.connected)
+        do {
+            try await app.installUpdate(update, file: file, arm: { _, _, _ in
+                XCTAssertTrue(app.connected)
+                throw UpdateError.authorization
+            })
+            XCTFail()
+        } catch UpdateError.authorization {}
+        XCTAssertTrue(app.connected)
+        XCTAssertFalse(app.updating)
         var cancelled = false
         do {
             try await app.installUpdate(update, file: file, arm: { _, url, _ in
                 try Data("changed".utf8).write(to: url)
-                return { cancelled = true }
+                return PreparedUpdate(commit: { XCTFail() }, cancel: { cancelled = true })
             })
             XCTFail()
         } catch UpdateError.mismatch {}

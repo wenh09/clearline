@@ -3,8 +3,7 @@ import ClearlineKit
 
 private struct ConnectionFeedbackView: View {
     @EnvironmentObject var model: AppModel
-    @Environment(\.colorScheme) private var scheme
-    private var accent: Color { scheme == .dark ? .mint : Color(rgb: 0x07667a) }
+    private var accent: Color { .primary }
     private let phases: [(ConnectionProgress.Phase, String)] = [(.server, "连接服务器"), (.checking, "验证网络"), (.applying, "接入 Mac")]
     var body: some View {
         TimelineView(.animation(minimumInterval: 0.1, paused: !model.busy)) { _ in
@@ -50,55 +49,64 @@ struct Dashboard: View {
     @Environment(\.colorScheme) private var scheme
     @EnvironmentObject private var model: AppModel
     @State private var showDetails = false
-    private var mint: Color { Color(rgb: scheme == .dark ? 0x63F6C6 : 0x007D69) }
-    private var violet: Color { Color(rgb: scheme == .dark ? 0xB9ADFF : 0x6856C8) }
+    private var ink: Color { Color(rgb: scheme == .dark ? 0xEEEEEE : 0x191919) }
+    private var paper: Color { scheme == .dark ? Color(rgb: 0x202020) : .white }
 
     var body: some View {
         VStack(spacing: 0) {
-            header.frame(height: 46)
-            connection.padding(.vertical, 14)
-            if model.connected { activity.padding(.top, 4).padding(.bottom, 8) }
+            header.frame(height: 48)
+            Divider()
+            connection.padding(.vertical, 26)
+            if model.connected { activity.padding(.bottom, 24) }
             if let result = resultText, !model.storageError {
                 Button { showDetails = true } label: {
                     HStack(spacing: 5) {
                         Text(result).lineLimit(1).truncationMode(.tail)
                         Image(systemName: "chevron.right").font(.system(size: 10))
                     }.frame(maxWidth: .infinity, minHeight: 26, alignment: .leading).contentShape(Rectangle())
-                }.font(.system(size: 12)).foregroundStyle(notice == nil ? Color.secondary : scheme == .dark ? Color.orange : Color(rgb: 0x99420C))
-                    .buttonStyle(.plain).help(result)
+                }.font(.system(size: 12)).foregroundStyle(notice == nil ? Color.secondary : ink)
+                    .buttonStyle(.plain).help(result).padding(.bottom, 14)
             }
-            shortcuts.padding(.top, 14).padding(.bottom, 19)
         }
-        .padding(.horizontal, 22).frame(width: Self.width)
+        .padding(.horizontal, 24).frame(width: Self.width)
         .background { SignalBackground() }
     }
 
     private var header: some View {
         ZStack(alignment: .trailing) {
             HStack(spacing: 5) {
-                SignalMark().fill(mint).frame(width: 21, height: 15).accessibilityHidden(true)
+                SignalMark().fill(ink).frame(width: 21, height: 15).accessibilityHidden(true)
                 Text("去美国").font(.system(size: 14, weight: .semibold))
             }.frame(maxWidth: .infinity)
             WindowControls().frame(width: 58, height: 20)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            Button { showDetails = true } label: {
-                Image(systemName: "info.circle").font(.system(size: 16))
-                    .foregroundStyle(.secondary).frame(width: 30, height: 30).contentShape(Rectangle())
+            Button {
+                model.isSpeedTesting ? model.stopSpeedTest() : model.startSpeedTest()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: model.isSpeedTesting ? "stop.fill" : "speedometer")
+                    Text(model.isCancellingSpeed ? "停止中" : model.isSpeedTesting ? "停止" : "测速")
+                }.font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                    .frame(height: 30).contentShape(Rectangle())
             }
-            .buttonStyle(InteractiveStyle(surface: .segment))
-            .accessibilityLabel("连接详情").help("连接详情与出口验证")
-            .popover(isPresented: $showDetails) { details }
+            .buttonStyle(.plain)
+            .disabled(model.busy || model.isVerifyingExit || model.isCancellingSpeed || model.diagnosticRunning)
+            .help(model.connected ? "通过当前连接测速，最多下载 5 MB" : "测试本机网络，最多下载 5 MB")
         }
     }
 
     private var connection: some View {
         HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(model.statusTitle)
-                    .font(.system(size: 27, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.76)
-                statusLine.font(.system(size: 13)).foregroundStyle(.secondary)
-                    .lineLimit(1).monospacedDigit()
+            Button { showDetails = true } label: {
+                VStack(alignment: .leading, spacing: 7) {
+                    Text(model.statusTitle)
+                        .font(.system(size: 26, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.76)
+                    statusLine.font(.system(size: 13)).foregroundStyle(.secondary)
+                        .lineLimit(1).monospacedDigit()
+                }.contentShape(Rectangle())
             }
+            .buttonStyle(.plain).help("连接详情与出口验证")
+            .popover(isPresented: $showDetails) { details }
             Spacer(minLength: 0)
             primaryAction
         }
@@ -137,7 +145,7 @@ struct Dashboard: View {
     private var primaryAction: some View {
         let waiting = model.busy || model.loadingProfiles
         let active = model.connected
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
         return Button { model.performPrimaryAction() } label: {
             HStack(spacing: 6) {
                 if waiting {
@@ -151,11 +159,9 @@ struct Dashboard: View {
                 }
             }
             .font(.system(size: 14, weight: .semibold))
-            .foregroundStyle(active || waiting ? mint : Color.white)
-            .frame(width: 84, height: 38)
-            .background(active || waiting ? mint.opacity(0.10) : Color(rgb: 0x00765E), in: shape)
-            .background(.thinMaterial, in: shape)
-            .overlay(shape.strokeBorder(active || waiting ? mint.opacity(0.32) : .white.opacity(0.18)))
+            .foregroundStyle(waiting ? ink : paper)
+            .frame(width: 88, height: 38)
+            .background(waiting ? ink.opacity(0.08) : ink, in: shape)
             .contentShape(shape)
         }
         .fixedSize()
@@ -166,12 +172,12 @@ struct Dashboard: View {
 
     private var activity: some View {
         let rates = model.traffic.rates
-        return VStack(spacing: 14) {
-            TrafficGraph(rates: rates, download: mint, upload: violet)
-                .frame(height: 64).padding(.horizontal, -5)
+        return VStack(spacing: 18) {
+            TrafficGraph(rates: rates, download: ink, upload: ink.opacity(0.48))
+                .frame(height: 74).padding(.horizontal, -5)
             HStack(spacing: 6) {
-                rate("下载", symbol: "arrow.down", color: mint, value: rates.last?.down)
-                rate("上传", symbol: "arrow.up", color: violet, value: rates.last?.up)
+                rate("下载", symbol: "arrow.down", color: ink, value: rates.last?.down)
+                rate("上传", symbol: "arrow.up", color: .secondary, value: rates.last?.up)
                 reading("响应", symbol: "waveform.path.ecg", color: .secondary,
                         number: model.latency.map { String($0) }, unit: "ms")
                     .frame(width: 78)
@@ -192,11 +198,11 @@ struct Dashboard: View {
     private func reading(_ label: String, symbol: String, color: Color, number: String?, unit: String) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 4) {
-                Image(systemName: symbol).font(.system(size: 12, weight: .bold)).foregroundStyle(color)
+                Image(systemName: symbol).font(.system(size: 12, weight: .medium)).foregroundStyle(color)
                 Text(label).foregroundStyle(.secondary).font(.system(size: 12, weight: .medium))
             }
             HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(number ?? "—").font(.system(size: 21, weight: .semibold, design: .rounded)).monospacedDigit()
+                Text(number ?? "—").font(.system(size: 21, weight: .medium)).monospacedDigit()
                 if number != nil { Text(unit).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary) }
             }.lineLimit(1).minimumScaleFactor(0.74)
         }.frame(maxWidth: .infinity, alignment: .leading)
@@ -236,32 +242,6 @@ struct Dashboard: View {
     private var limitedResponse: String? {
         guard let site = model.speedReport?.ordinary, site.limited else { return nil }
         return site.message.isEmpty ? "测速请求受限" : site.message
-    }
-
-    private var shortcuts: some View {
-        HStack(spacing: 8) {
-            Button { model.showCloudSetup = true } label: { shortcut("连接设置", "slider.horizontal.3") }
-                .disabled(model.busy || model.loadingProfiles)
-            Button { DirectDomainEditor.show() } label: { shortcut("直连域名", "list.bullet") }
-                .disabled(model.busy)
-            Button { model.isSpeedTesting ? model.stopSpeedTest() : model.startSpeedTest() } label: {
-                shortcut(model.isCancellingSpeed ? "停止中" : model.isSpeedTesting ? "停止" : model.connected ? "测速" : "本机测速",
-                         model.isSpeedTesting ? "stop.circle" : "speedometer")
-            }
-            .disabled(model.busy || model.isVerifyingExit || model.isCancellingSpeed || model.diagnosticRunning)
-            .help("最多下载 5 MB，检测响应和下载速度。")
-        }.buttonStyle(InteractiveStyle(surface: .power))
-    }
-
-    private func shortcut(_ label: String, _ symbol: String) -> some View {
-        HStack(spacing: 5) { Image(systemName: symbol); Text(label) }
-            .font(.system(size: 12, weight: .medium)).lineLimit(1)
-            .foregroundStyle(scheme == .dark ? Color.white : Color(rgb: 0x1A3242))
-            .frame(maxWidth: .infinity, minHeight: 34)
-            .background(.white.opacity(scheme == .dark ? 0.08 : 0.30), in: Capsule())
-            .overlay(Capsule().strokeBorder(LinearGradient(colors: [.white.opacity(0.6), .white.opacity(0.1)],
-                                                            startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8))
-            .contentShape(Capsule()).signalGlass()
     }
 
     private var details: some View {

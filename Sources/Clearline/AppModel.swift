@@ -236,6 +236,7 @@ import Combine
     @Published var activity: [String] = []
     @Published var showUpdates = false
     private var quitAfterUpdateDismissal = false
+    @Published private(set) var updating = false
 
     func updateSheetDidDismiss() {
         guard quitAfterUpdateDismissal else { return }
@@ -332,6 +333,7 @@ import Combine
         transferImport = importing; showTransfer = true
     }
     func performPrimaryAction() {
+        guard !updating else { return }
         if !storageError && profiles.isEmpty && !connected && !busy { showCloudSetup = true }
         else { toggle() }
     }
@@ -767,28 +769,40 @@ import Combine
         try profileSaver(updated); profiles = updated; log("加密迁移文件已导入")
     }
     func quit() {
+        guard !updating else { return }
         Task { if await prepareToQuit() { NSApp.terminate(nil) } }
     }
 
     func installUpdate(_ update: ReleaseUpdate, file: URL,
-                       arm: (UpdateHandoff, URL, String) throws -> () -> Void = UpdateRelaunch.arm) async throws {
+                       arm: (UpdateHandoff, URL, String) async throws -> PreparedUpdate = UpdateRelaunch.arm) async throws {
+        guard !updating else { throw UpdateError.busy }
+        updating = true
+        defer { if !quitAfterUpdateDismissal { updating = false } }
         // Fail before touching the live connection if the cache was changed or evicted.
         try await ReleaseClient.recheck(update, file: file)
         guard !busy, !diagnosticRunning else { throw UpdateError.busy }
         let ticket = UpdateHandoff(target: update.build, reconnect: connected, profileID: displayedProfile?.id)
-        let cancel: () -> Void
-        do { cancel = try arm(ticket, file, update.sha256) } catch { throw UpdateError.relaunch }
-        guard await prepareToQuit() else { cancel(); throw UpdateError.restore }
+        let prepared: PreparedUpdate
+        do { prepared = try await arm(ticket, file, update.sha256) }
+        catch { throw error as? UpdateError ?? .relaunch }
+        guard !Task.isCancelled, !busy, !diagnosticRunning, ticket.reconnect == connected,
+              !connected || ticket.resumeID(in: profiles.map(\.id)) == displayedProfile?.id else {
+            prepared.cancel()
+            throw UpdateError.busy
+        }
+        guard await prepareToQuit() else { prepared.cancel(); throw UpdateError.restore }
         do {
             try await ReleaseClient.recheck(update, file: file)
+            try Task.checkCancellation()
+            try prepared.commit()
         } catch {
-            cancel()
+            prepared.cancel()
             state = .idle
             if ticket.reconnect { pendingResume = ticket; resumeAfterUpdateIfNeeded() }
             throw error
         }
         // A modal update sheet can veto app termination. Let SwiftUI remove
-        // it first. The agent will open Installer only after this PID is gone.
+        // it first. The agent commits only after this PID is gone.
         quitAfterUpdateDismissal = true
         showUpdates = false
     }

@@ -51,7 +51,7 @@ struct UpdateSheet: View {
                 buttons
             }
         }
-        .padding(24).frame(width: 430)
+        .padding(24).frame(width: 410).tint(.primary)
         .interactiveDismissDisabled(installing)
         .onAppear { check() }
         .fileImporter(isPresented: $selectingPackage, allowedContentTypes: [UTType(filenameExtension: "pkg") ?? .package]) { result in
@@ -68,7 +68,7 @@ struct UpdateSheet: View {
         }
         .onDisappear {
             task?.cancel()
-            if !installing, let localCopy { try? FileManager.default.removeItem(at: localCopy.deletingLastPathComponent()) }
+            if let localCopy { try? FileManager.default.removeItem(at: localCopy.deletingLastPathComponent()) }
         }
     }
 
@@ -94,19 +94,14 @@ struct UpdateSheet: View {
         case .current: Text("GitHub 暂无更高的正式版。")
         case .available(let u):
             Text("发现第\(u.build)版").font(.headline)
-            Text("完整安装包约\(ByteCountFormatter.string(fromByteCount: u.size, countStyle: .file))，包含「去美国」和网络组件。下载时保持连接，校验通过后再由你决定何时安装。")
+            Text("更新大小约\(ByteCountFormatter.string(fromByteCount: u.size, countStyle: .file))。下载和校验期间保持连接，授权后会自动安装并重启。")
+            Text(model.connected ? "网络会短暂中断，重启后自动恢复当前连接。" : "重启后将保持未连接。").foregroundStyle(.secondary)
         case .downloading(let u): progress("正在下载并校验第\(u.build)版…")
         case .ready(let u, _):
-            if u.tag.isEmpty {
-                Text("本地安装包 · 第\(u.build)版").font(.headline)
-                Text("已核对版本和组件，未验证发布者。请只安装来源可信的文件。")
-            } else {
-                Label("第\(u.build)版已通过 SHA-256 校验", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(.teal).font(.headline)
-            }
-            Text("请先保存工作。继续后「去美国」会断开连接、恢复网络设置并打开系统安装器。安装时需管理员确认。")
-            Text(model.connected ? "安装成功后会自动重启「去美国」并恢复当前连接。" : "安装成功后会自动重启「去美国」，保持未连接。").foregroundStyle(.secondary)
-        case .installing: progress("正在准备安装，请稍候…")
+            Text("本地安装包 · 第\(u.build)版").font(.headline)
+            Text("已核对版本和组件，未验证发布者。仅在信任来源时继续。安装包将以管理员权限运行。")
+            Text(model.connected ? "授权后会短暂断网，重启后恢复当前连接。" : "更新后自动重启并保持未连接。").foregroundStyle(.secondary)
+        case .installing: progress("正在准备更新，请在系统提示中授权…")
         case .failed(let message): Text(message)
         }
     }
@@ -121,13 +116,19 @@ struct UpdateSheet: View {
         case .current: cancel("完成")
         case .available(let u):
             cancel("稍后")
-            Button("下载更新") {
+            Button("立即更新") {
                 phase = .downloading(u)
-                run(fallback: .download) { .ready(u, try await ReleaseClient.download(u)) }
-            }.keyboardShortcut(.defaultAction)
+                run(fallback: .download) {
+                    let file = try await ReleaseClient.download(u)
+                    try Task.checkCancellation()
+                    phase = .installing
+                    try await model.installUpdate(u, file: file)
+                    return .installing
+                }
+            }.keyboardShortcut(.defaultAction).disabled(model.busy || model.diagnosticRunning)
         case .ready(let u, let file):
             cancel("稍后")
-            Button("退出并安装") {
+            Button("安装此更新") {
                 phase = .installing
                 run(fallback: .installer) {
                     try await model.installUpdate(u, file: file)

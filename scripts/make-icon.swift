@@ -23,15 +23,15 @@ func shape(_ points: [(CGFloat, CGFloat)], _ color: Int) {
 }
 
 bg.addClip()
-rgb(0x0b0e10).setFill()
+rgb(0x181818).setFill()
 bg.fill()
 // Two cut chevrons share the silhouette used in the title bar.
 for x: CGFloat in [227, 471] {
     shape([(x, 748), (x + 146, 748), (x + 338, 512),
-           (x + 146, 276), (x, 276), (x + 192, 512)], 0x67ff9f)
+           (x + 146, 276), (x, 276), (x + 192, 512)], 0xffffff)
 }
 for (x, y, width) in [(174, 617, 119), (225, 491, 125), (146, 365, 147)] {
-    rgb(0x67ff9f).setFill()
+    rgb(0xffffff).setFill()
     NSBezierPath(rect: NSRect(x: x, y: y, width: width, height: 42)).fill()
 }
 NSGraphicsContext.restoreGraphicsState()

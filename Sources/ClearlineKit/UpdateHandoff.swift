@@ -4,7 +4,7 @@ import CryptoKit
 /// One short-lived, per-user ticket. No profile contents, server names or executable paths.
 public struct UpdateHandoff: Codable, Equatable, Sendable {
     public let id: UUID
-    public let target: Int
+    public private(set) var target: Int
     public let previousPID: Int32
     public let created: TimeInterval
     public let reconnect: Bool
@@ -25,6 +25,12 @@ public struct UpdateHandoff: Codable, Equatable, Sendable {
         self.reconnect = reconnect
         self.profileHash = reconnect ? profileID.map(Self.hash) : nil
         self.created = now.timeIntervalSince1970
+    }
+
+    public func recovering(previousBuild: Int) -> Self {
+        var fallback = self
+        fallback.target = previousBuild
+        return fallback
     }
 
     private static func hash(_ value: String) -> String {
@@ -99,12 +105,12 @@ public struct UpdateHandoff: Codable, Equatable, Sendable {
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() == digest
     }
 
-    public func receiptsMatch(version: String, receipts: [[String: Any]]) -> Bool {
+    public func receiptsMatch(version: String, receipts: [[String: Any]], fresh: Bool = true) -> Bool {
         let ids = ["org.clearline.client.pkg", "org.clearline.tunnel.pkg"]
         guard receipts.count == ids.count else { return false }
         return zip(ids, receipts).allSatisfy { id, info in
             info["pkgid"] as? String == id && info["pkg-version"] as? String == version + "." + String(target) &&
-            info["volume"] as? String == "/" && ((info["install-time"] as? NSNumber)?.doubleValue ?? 0) >= floor(created)
+            info["volume"] as? String == "/" && (!fresh || ((info["install-time"] as? NSNumber)?.doubleValue ?? 0) >= floor(created))
         }
     }
 }

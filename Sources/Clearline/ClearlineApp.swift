@@ -93,7 +93,6 @@ private struct MenuContents: View {
         Button(model.connected || model.busy ? "断开连接" : model.primaryActionTitle) { model.performPrimaryAction() }
             .disabled(model.loadingProfiles || model.state == .disconnecting)
         Divider()
-        Button("直连域名…") { DirectDomainEditor.show() }.disabled(model.busy)
         UpdateMenuButton()
         Button("打开「去美国」") { ClearlineAppDelegate.showMainWindow(using: openWindow) }
         Divider()
@@ -103,12 +102,16 @@ private struct MenuContents: View {
 
 struct MainView: View {
     @EnvironmentObject var model: AppModel
+    @State private var failedUpdate = ProcessInfo.processInfo.arguments.contains("--update-failed")
     @EnvironmentObject private var appDelegate: ClearlineAppDelegate
     @Environment(\.openWindow) private var openWindow
     var body: some View {
         Dashboard()
         .padding(.top, -20)
         .onAppear { appDelegate.openWindow = openWindow }
+        .alert("更新未完成，已重新打开原版本。", isPresented: $failedUpdate) {
+            Button("知道了", role: .cancel) {}
+        }
         .sheet(isPresented: $model.showUpdates, onDismiss: model.updateSheetDidDismiss) { UpdateSheet().environmentObject(model) }
         .sheet(isPresented: $model.showImport) { ImportView().environmentObject(model) }
         .sheet(isPresented: $model.showTransfer) { TransferView(importing: model.transferImport).environmentObject(model) }

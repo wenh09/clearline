@@ -14,7 +14,8 @@ enum UpdateError: String, LocalizedError {
     case invalid = "发布信息缺少匹配的完整安装包或校验值，请查看发布页。"
     case download = "下载未完成，请检查网络后重试。"
     case mismatch = "安装包校验失败，已停止更新。请重新下载。"
-    case installer = "无法打开系统安装器。请到发布页下载完整安装包。"
+    case authorization = "未完成管理员授权或更新准备，已停止更新。"
+    case installer = "无法完成更新，请稍后重试。"
     var errorDescription: String? { rawValue }
 }
 
