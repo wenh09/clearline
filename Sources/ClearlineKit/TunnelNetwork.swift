@@ -4,7 +4,12 @@ import SystemConfiguration
 
 public struct TunnelNetworkFailure: LocalizedError {
     public let errorDescription: String?
-    public init(_ message: String) { errorDescription = message }
+    public enum Recovery { case stop, waitForUplink, rebuild }
+    public let recovery: Recovery
+    public init(_ message: String, recovery: Recovery = .stop) {
+        errorDescription = message
+        self.recovery = recovery
+    }
 }
 
 /// Only the privileged daemon calls this with the real command runner. Tests
@@ -30,6 +35,7 @@ public final class TunnelNetwork {
     private let run: ([String]) throws -> String
     private let lock = NSRecursiveLock()
     private var active: Journal?
+    private var missingUplinkSamples = 0
     typealias SplitDNS = (isCurrent: () -> Bool, remove: () -> Void)
     private var splitDNS: SplitDNS?
     var configureSplitDNS: ([String]) throws -> SplitDNS = TunnelNetwork.addSplitDNS
@@ -80,9 +86,14 @@ public final class TunnelNetwork {
         return result
     }
     private func physicalRoute() throws -> (interface: String, gateway: String) {
-        let route = fields(try run(["/sbin/route", "-n", "get", "default"]))
-        guard let interface = route["interface"], interface.range(of: "^(en|bridge|bond)[0-9]+$", options: .regularExpression) != nil,
-              let gateway = route["gateway"], Self.validIPv4(gateway) else { throw TunnelNetworkFailure("全局隧道需要直连的 Wi-Fi 或以太网入口，请先停用其他 VPN") }
+        let unavailable = TunnelNetworkFailure("正在等待 Wi-Fi 或以太网恢复", recovery: .waitForUplink)
+        guard let output = try? run(["/sbin/route", "-n", "get", "default"]) else { throw unavailable }
+        let route = fields(output)
+        guard let interface = route["interface"] else { throw unavailable }
+        guard interface.range(of: "^(en|bridge|bond)[0-9]+$", options: .regularExpression) != nil else {
+            throw TunnelNetworkFailure("全局隧道需要直连的 Wi-Fi 或以太网入口，请先停用其他 VPN")
+        }
+        guard let gateway = route["gateway"], Self.validIPv4(gateway) else { throw unavailable }
         return (interface, gateway)
     }
     public static func validIPv4(_ text: String) -> Bool {
@@ -160,8 +171,12 @@ public final class TunnelNetwork {
         _ = try run(["/sbin/ifconfig", interface, "inet", "192.0.2.253", Self.probeAddress, "mtu", "1280", "up"])
         _ = try run(["/sbin/ifconfig", interface, "inet6", "fd7a:115c:a1e0:ffff::1", "prefixlen", "126", "alias"])
     }
-    private func verifyEntry(_ endpoint: String) throws {
+    private func verifyEntry(_ endpoint: String, ownedBy tunnel: String? = nil) throws {
         let route = fields(try run(["/sbin/route", "-n", "get", endpoint]))
+        if let tunnel, route["interface"] == tunnel {
+            // DHCP removed our host bypass. Never dial the entry through our own utun.
+            throw TunnelNetworkFailure("服务器入口路由已丢失，正在重建连接", recovery: .rebuild)
+        }
         guard let interface = route["interface"], interface.range(of: "^(en|bridge|bond)[0-9]+$", options: .regularExpression) != nil else {
             throw TunnelNetworkFailure("服务器入口被全局路由接管，已停止以避免隧道循环")
         }
@@ -182,10 +197,20 @@ public final class TunnelNetwork {
             && gateways.contains(route["gateway"] ?? "") && flags.contains("STATIC") && flags.contains("IFSCOPE")
             && !flags.contains("WASCLONED") && (!owned || flags.contains("PROTO1"))
     }
+    private func checkScopedOwnership(_ route: [String: String], owned: Bool) throws {
+        // A disappeared bypass can be rebuilt. A replacement owned by someone
+        // else must not be changed or deleted during automatic recovery.
+        if owned && !((route["flags"] ?? "").contains("IFSCOPE") && route["mask"] == "128.0.0.0") {
+            throw TunnelNetworkFailure("直连路由已丢失，正在重建连接", recovery: .rebuild)
+        }
+    }
     private func verifyDirect(_ journal: Journal, gateway: String) throws {
         guard let interface = journal.directInterface else { return }
         for prefix in Self.directPrefixes {
-            guard physicalBypass(scopedRoute(prefix, interface), prefix: prefix, interface: interface, gateways: [gateway], owned: journal.directRoutes?.contains(prefix) == true) else {
+            let route = scopedRoute(prefix, interface)
+            let owned = journal.directRoutes?.contains(prefix) == true
+            try checkScopedOwnership(route, owned: owned)
+            guard physicalBypass(route, prefix: prefix, interface: interface, gateways: [gateway], owned: owned) else {
                 throw TunnelNetworkFailure("普通网页的直连路由不可用，请重新连接")
             }
         }
@@ -248,11 +273,20 @@ public final class TunnelNetwork {
         for snapshot in journal.dns {
             guard try dns(snapshot.service) == [Self.dnsAddress] else { throw TunnelNetworkFailure("DNS 设置已被其他软件修改，请重新连接") }
         }
-        try verifyEntry(journal.endpoint)
-        let physical = try physicalRoute()
-        if let interface = journal.directInterface, interface != physical.interface {
-            throw TunnelNetworkFailure("网络接口已改变，请重新连接以恢复普通网页直连")
+        // The existing two-second timer supplies the grace period. Keep the
+        // tunnel and its resolver during short link drops, never on conflicts.
+        let physical: (interface: String, gateway: String)
+        do {
+            physical = try physicalRoute()
+            missingUplinkSamples = 0
+        } catch let failure as TunnelNetworkFailure where failure.recovery == .waitForUplink && missingUplinkSamples < 2 {
+            missingUplinkSamples += 1
+            return
         }
+        if let interface = journal.directInterface, interface != physical.interface {
+            throw TunnelNetworkFailure("网络接口已改变，正在重建连接", recovery: .rebuild)
+        }
+        try verifyEntry(journal.endpoint, ownedBy: journal.ownsServerRoute ? journal.interface : nil)
         let current = physical.gateway
         if current != journal.gateways.last {
             let route = fields(try run(["/sbin/route", "-n", "get", journal.endpoint]))
@@ -263,6 +297,7 @@ public final class TunnelNetwork {
             if let interface = journal.directInterface {
                 for prefix in journal.directRoutes ?? [] {
                     let existing = scopedRoute(prefix, interface)
+                    try checkScopedOwnership(existing, owned: true)
                     guard physicalBypass(existing, prefix: prefix, interface: interface, gateways: previousGateways, owned: true) else { throw TunnelNetworkFailure("普通网页的直连路由已改变，请重新连接") }
                     _ = try run(["/sbin/route", "-n", "change", "-inet", prefix, current, "-ifscope", interface, "-proto1"])
                 }
@@ -270,10 +305,16 @@ public final class TunnelNetwork {
             if journal.ownsServerRoute { _ = try run(["/sbin/route", "-n", stillOwned ? "change" : "add", "-host", journal.endpoint, current]) }
         }
         try verifyDirect(journal, gateway: current)
+        // Keep both gateways for rollback only until the move has succeeded.
+        if journal.gateways.count > 1 {
+            journal.gateways = [current]
+            try store(journal)
+        }
     }
 
     public func restore(owner: UInt32? = nil) throws {
         lock.lock(); defer { lock.unlock() }
+        missingUplinkSamples = 0
         if journalURL.path == Self.journalPath, !FileManager.default.fileExists(atPath: journalURL.path), FileManager.default.fileExists(atPath: Self.legacyJournalPath) {
             try prepareDirectory()
             let attributes = try FileManager.default.attributesOfItem(atPath: Self.legacyJournalPath)

@@ -267,6 +267,7 @@ import Combine
     private var session = UUID()
     private var wantsConnection = false
     private var backoff = ReconnectBackoff()
+    private var readySince: TimeInterval?
     private var lastFailureRetryable = true
     private var preferredProfileID: String?
     private var pendingResume: UpdateHandoff?
@@ -399,14 +400,15 @@ import Combine
     func networkChanged(_ status: NWPath.Status, signature: String? = nil) {
         let changed = status == .satisfied && signature != nil && networkSignature != nil && signature != networkSignature
         if let signature { networkSignature = signature }
+        let wasOffline = lastPath == .unsatisfied
         lastPath = status
-        if status == .unsatisfied && wantsConnection && !waitingForNetwork {
+        if status == .unsatisfied && wantsConnection && !wasOffline {
             waitingForNetwork = true; networkCheckTask?.cancel()
             if coreSupportsRetention, let core {
                 do { try core.send(["action": "network", "id": UUID().uuidString, "available": false]) }
                 catch { scheduleReconnect(immediately: true) }
             } else { scheduleReconnect(immediately: true) }
-        } else if status == .satisfied && waitingForNetwork && wantsConnection {
+        } else if status == .satisfied && (wasOffline || waitingForNetwork) && wantsConnection {
             waitingForNetwork = false
             if coreSupportsRetention, let core {
                 do { try core.send(["action": "network", "id": UUID().uuidString, "available": true]) }
@@ -480,7 +482,7 @@ import Combine
     func cancelNetworkCheck() { showNetworkCheck = false; networkPreflight = nil }
     private func startConnection(_ profile: Profile) {
         guard prepareSystemTunnel() else { return }
-        wantsConnection = true; backoff.reset(); waitingForNetwork = false
+        wantsConnection = true; backoff.reset(); readySince = nil; waitingForNetwork = false
         session = UUID(); let token = session
         startProgress(.connect, phase: core != nil || recoveryNeeded ? .restoring : .server)
         if lastPath == .unsatisfied { scheduleReconnect(immediately: true); return }
@@ -547,12 +549,13 @@ import Combine
                 state = .reconnecting; proxyRetainedDuringRecovery = proxyApplied
                 if connectionProgress?.endedAt != nil || connectionProgress?.kind != .reconnect { startProgress(.reconnect, phase: phase) } else { advanceProgress(phase) }
             }
-            waitingForNetwork = value == "offline"
+            waitingForNetwork = lastPath == .unsatisfied || value == "offline"
             let delay = (event["retryAfterMs"] as? NSNumber)?.doubleValue ?? 0
             retryUntil = phase == .waiting && !waitingForNetwork ? operationNow + delay / 1000 : nil
             statusNote = waitingForNetwork ? "网络暂不可用" : (event["message"] as? String)
         case "alternate": statusNote = "正在尝试备用连接…"
         case "recovered":
+            guard lastPath != .unsatisfied else { return }
             coreSupportsRetention = true; transportReady = true; waitingForNetwork = false
             preferredProfileID = event["profileID"] as? String
             latency = event["latencyMs"] as? Int; lastHealthAt = Date(); retryUntil = nil; statusNote = nil
@@ -593,9 +596,9 @@ import Combine
         }
     }
     private func finishReadyConnection() {
-        guard transportReady, proxyApplied else { return }
+        guard transportReady, proxyApplied, !waitingForNetwork else { return }
         finishProgress(); connectMs = connectionProgress.map { Int($0.elapsed(at: operationNow) * 1000) }
-        state = .connected; connectedAt = Date(); backoff.reset(); statusNote = nil; retryUntil = nil
+        state = .connected; connectedAt = Date(); readySince = operationNow; statusNote = nil; retryUntil = nil
         networkPreflight = nil
         message = protectionNote; connectTimeout?.cancel()
         if verifyAfterSetup { verifyAfterSetup = false; verifyExit() }
@@ -699,6 +702,12 @@ import Combine
     }
     private func scheduleReconnect(immediately: Bool = false) {
         guard wantsConnection, reconnect, let profile = selected else { return }
+        // A brief ready/exit loop must not reset the retry rate on each pass.
+        if let readySince, operationNow - readySince >= 30 { backoff.reset() }
+        readySince = nil
+        // During cleanup a network return must wake the next session, never
+        // send a command to the process that is being torn down.
+        coreSupportsRetention = false
         let lastError = statusNote
         networkCheckTask?.cancel(); retryTask?.cancel(); connectTimeout?.cancel(); session = UUID(); state = .reconnecting
         let token = session; let delay = immediately ? 0 : reconnectPause(backoff.nextDelay())

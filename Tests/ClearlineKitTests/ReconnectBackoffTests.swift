@@ -5,8 +5,8 @@ final class ReconnectBackoffTests: XCTestCase {
     func testRetriesContinueBeyondFiveWithBoundedRate() {
         var backoff = ReconnectBackoff()
         let delays = (0..<1000).map { _ in backoff.nextDelay() }
-        XCTAssertEqual(Array(delays.prefix(6)), [1, 2, 4, 8, 16, 30])
-        XCTAssertTrue(delays.dropFirst(6).allSatisfy { $0 == 30 })
+        XCTAssertEqual(Array(delays.prefix(6)), [1, 2, 4, 8, 12, 12])
+        XCTAssertTrue(delays.dropFirst(6).allSatisfy { $0 == 12 })
         XCTAssertLessThanOrEqual(backoff.attempts, 30)
     }
     func testSuccessOrManualConnectRestartsShortRecoveryDelay() {

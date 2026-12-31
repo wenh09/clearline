@@ -106,6 +106,11 @@ func run(r Request, input *bufio.Reader) error {
 	return runSession(ctx, r, input, emit, defaultSessionOptions())
 }
 
+const (
+	healthInterval = 15 * time.Second
+	healthRecheck  = 2 * time.Second
+)
+
 func runTransport(r Request, input *bufio.Reader) error {
 	policy, e := NewRoutingPolicy(r.RoutingMode, r.ProxyDomains, r.Bypass)
 	if e != nil {
@@ -188,7 +193,7 @@ func runTransport(r Request, input *bufio.Reader) error {
 	}()
 	stats := time.NewTicker(time.Second)
 	defer stats.Stop()
-	health := time.NewTicker(30 * time.Second)
+	health := time.NewTimer(healthInterval)
 	defer health.Stop()
 	type sample struct {
 		ms  int64
@@ -199,6 +204,7 @@ func runTransport(r Request, input *bufio.Reader) error {
 	var failed int
 	var checkID string
 	launchCheck := func(id string) {
+		health.Stop()
 		checking = true
 		checkID = id
 		go func() {
@@ -297,6 +303,8 @@ func runTransport(r Request, input *bufio.Reader) error {
 		case <-health.C:
 			if !checking && speedID == "" {
 				launchCheck("")
+			} else {
+				health.Reset(healthRecheck)
 			}
 		case result := <-results:
 			checking = false
@@ -309,7 +317,9 @@ func runTransport(r Request, input *bufio.Reader) error {
 				if failed >= 2 || forced {
 					return errors.New("连接已失去响应，正在恢复")
 				}
+				health.Reset(healthRecheck)
 			} else {
+				health.Reset(healthInterval)
 				failed = 0
 				emit(map[string]any{"event": "health", "ok": true, "latencyMs": result.ms, "checkID": id})
 			}

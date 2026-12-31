@@ -348,3 +348,81 @@ func TestLateWorkerReadyCannotUndoOfflineState(t *testing.T) {
 		}
 	}
 }
+
+func TestPacketSessionRecoveryRequiresKnownCauseBeforeStartup(t *testing.T) {
+	for _, tc := range []struct {
+		label         string
+		err           error
+		started, want bool
+	}{
+		{"unavailable helper", errors.New("setup failed"), false, false},
+		{"control stream closed", io.EOF, true, true},
+		{"missing uplink during install", connectionError{message: "offline", retryable: true}, false, true},
+		{"foreign route", connectionError{message: "other VPN"}, true, false},
+		{"verification failed", errors.New("different exit"), false, false},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			if got := retryableConnectionError(packetSessionError(tc.err, tc.started)); got != tc.want {
+				t.Fatalf("retryable=%t want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestReconnectBackoffStaysBounded(t *testing.T) {
+	delay := defaultSessionOptions().retryDelay
+	for attempt, want := range []int{1, 2, 4, 8, 12, 12} {
+		if got := delay(attempt); got != time.Duration(want)*time.Second {
+			t.Fatalf("attempt %d: %v", attempt, got)
+		}
+	}
+	if delay(10000) != 12*time.Second {
+		t.Fatal("long outage exceeded retry cap")
+	}
+}
+
+func cycleNetwork(t *testing.T, f *sessionFixture, ready map[string]any) map[string]any {
+	t.Helper()
+	previous := eventNumber(ready["transportPID"])
+	if previous <= 0 {
+		t.Fatal("missing worker PID")
+	}
+	available := false
+	for repeat := 0; repeat < 3; repeat++ {
+		f.send(t, ControlRequest{Action: "network", ID: "offline", Available: &available})
+	}
+	if state := f.event(t, "transportState"); state["state"] != "offline" {
+		t.Fatalf("unexpected offline state: %v", state["state"])
+	}
+	available = true
+	for repeat := 0; repeat < 3; repeat++ {
+		f.send(t, ControlRequest{Action: "network", ID: "online", Available: &available})
+	}
+	recovered := f.event(t, "recovered")
+	if recovered["httpPort"] != ready["httpPort"] || recovered["socksPort"] != ready["socksPort"] {
+		t.Fatal("changed frontend ports")
+	}
+	if next := eventNumber(recovered["transportPID"]); next <= 0 || next == previous {
+		t.Fatal("transport was not replaced")
+	}
+	if err := syscall.Kill(previous, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("prior worker still present: %v", err)
+	}
+	return recovered
+}
+
+func TestRepeatedNetworkEventsReplaceExactlyOneWorker(t *testing.T) {
+	var starts atomic.Int32
+	factory := fixtureCommand()
+	f := startSessionFixture(t, "127.0.0.1:1", func() (*exec.Cmd, error) {
+		starts.Add(1)
+		return factory()
+	})
+	ready := f.event(t, "ready")
+	for i := 1; i <= 12; i++ {
+		ready = cycleNetwork(t, f, ready)
+		if n := int(starts.Load()); n != i+1 {
+			t.Fatalf("%d cycles, %d worker starts", i, n)
+		}
+	}
+}

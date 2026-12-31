@@ -9,6 +9,7 @@ final class TunnelNetworkTests: XCTestCase {
         var failPrefix: String?
         var gateway = "192.0.2.1"
         var physicalInterface = "en1"
+        var uplinkMissing = false
         var clonedEntry = false
         var taggedScoped = Set<String>()
         func command(_ args: [String]) throws -> String {
@@ -21,6 +22,7 @@ final class TunnelNetworkTests: XCTestCase {
                 let scope = args.firstIndex(of: "-ifscope").map { args[$0 + 1] }
                 let key = base + (scope.map { "%" + $0 } ?? "")
                 if action == "get" {
+                    if key == "default" && uplinkMissing { throw TunnelNetworkFailure("no default route") }
                     if let route = routes[key] ?? (scope == nil ? nil : routes[base]) {
                         let scoped = scope != nil && routes[key] != nil
                         let flags = clonedEntry && key == "198.51.100.1" ? "<UP,GATEWAY,HOST,WASCLONED,IFSCOPE>" : "<UP,GATEWAY,STATIC" + (scoped ? ",IFSCOPE" : "") + (taggedScoped.contains(key) ? ",PROTO1" : "") + ">"
@@ -41,6 +43,74 @@ final class TunnelNetworkTests: XCTestCase {
         }
     }
     private func journal() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent("Clearline-network-test-" + UUID().uuidString) }
+    func testMissingUplinkWaitsForConsecutiveSamplesWithoutMutatingRoutes() throws {
+        let path = journal(); defer { try? FileManager.default.removeItem(at: path) }
+        let fake = FakeNetwork()
+        let manager = TunnelNetwork(journalURL: path, command: fake.command)
+        manager.configureSplitDNS = { _ in ({ true }, {}) }
+        fake.uplinkMissing = true
+        XCTAssertThrowsError(try manager.install(interface: "utun42", endpoint: "198.51.100.1", uid: 501, coexist: true)) {
+            XCTAssertEqual(($0 as? TunnelNetworkFailure)?.recovery, .waitForUplink)
+        }
+        XCTAssertTrue(fake.mutations.isEmpty)
+        fake.uplinkMissing = false
+        try manager.install(interface: "utun42", endpoint: "198.51.100.1", uid: 501, coexist: true)
+        let before = fake.mutations
+        for _ in 0..<5 {
+            fake.uplinkMissing = true
+            try manager.refresh(); try manager.refresh()
+            fake.uplinkMissing = false
+            try manager.refresh()
+        }
+        fake.uplinkMissing = true
+        try manager.refresh(); try manager.refresh()
+        XCTAssertThrowsError(try manager.refresh()) {
+            XCTAssertEqual(($0 as? TunnelNetworkFailure)?.recovery, .waitForUplink)
+        }
+        XCTAssertEqual(fake.mutations, before)
+        try manager.restore()
+        XCTAssertTrue(fake.routes.isEmpty)
+    }
+    func testMissingBypassCanRebuildButForeignVPNStopsImmediately() throws {
+        let path = journal(); defer { try? FileManager.default.removeItem(at: path) }
+        let fake = FakeNetwork()
+        let manager = TunnelNetwork(journalURL: path, command: fake.command)
+        try manager.install(interface: "utun42", endpoint: "198.51.100.1", uid: 501)
+        fake.physicalInterface = "utun77"
+        XCTAssertThrowsError(try manager.refresh()) {
+            XCTAssertEqual(($0 as? TunnelNetworkFailure)?.recovery, .stop)
+        }
+        fake.physicalInterface = "en1"
+        fake.routes["198.51.100.1"] = ("utun77", "")
+        XCTAssertThrowsError(try manager.refresh()) {
+            XCTAssertEqual(($0 as? TunnelNetworkFailure)?.recovery, .stop)
+        }
+        fake.routes["198.51.100.1"] = ("utun42", "")
+        XCTAssertThrowsError(try manager.refresh()) {
+            XCTAssertEqual(($0 as? TunnelNetworkFailure)?.recovery, .rebuild)
+        }
+        fake.routes["198.51.100.1"] = ("en1", fake.gateway)
+        fake.routes["0.0.0.0/1%en1"] = nil
+        XCTAssertThrowsError(try manager.refresh()) {
+            XCTAssertEqual(($0 as? TunnelNetworkFailure)?.recovery, .rebuild)
+        }
+        try manager.restore()
+        XCTAssertTrue(fake.routes.isEmpty)
+    }
+    func testManyGatewayMovesKeepOnlyTheCurrentGatewayAfterSuccess() throws {
+        let path = journal(); defer { try? FileManager.default.removeItem(at: path) }
+        let fake = FakeNetwork()
+        let manager = TunnelNetwork(journalURL: path, command: fake.command)
+        try manager.install(interface: "utun42", endpoint: "198.51.100.1", uid: 501)
+        for i in 2...25 {
+            fake.gateway = "192.0.2.\(i)"
+            try manager.refresh()
+        }
+        let snapshot = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: path), format: nil) as? [String: Any])
+        XCTAssertEqual(snapshot["gateways"] as? [String], [fake.gateway])
+        try manager.restore()
+        XCTAssertTrue(fake.routes.isEmpty)
+    }
     func testFullTunnelKeepsOriginalDNSAndRemovesOnlyItsTemporaryResolver() throws {
         let path = journal(); defer { try? FileManager.default.removeItem(at: path) }
         let fake = FakeNetwork()
@@ -59,7 +129,9 @@ final class TunnelNetworkTests: XCTestCase {
         XCTAssertEqual(fake.routes["8000::/1"]?.0, "utun42")
         try manager.refresh()
         current = false
-        XCTAssertThrowsError(try manager.refresh())
+        XCTAssertThrowsError(try manager.refresh()) {
+            XCTAssertEqual(($0 as? TunnelNetworkFailure)?.recovery, .stop)
+        }
         try manager.restore()
         XCTAssertTrue(registered.isEmpty)
         XCTAssertTrue(fake.routes.isEmpty)
@@ -134,7 +206,9 @@ final class TunnelNetworkTests: XCTestCase {
         let fake = FakeNetwork(); let manager = TunnelNetwork(journalURL: path, command: fake.command)
         try manager.install(interface: "utun42", endpoint: "198.51.100.1", uid: 501)
         fake.taggedScoped.remove("0.0.0.0/1%en1") // Another owner replaces it.
-        XCTAssertThrowsError(try manager.refresh())
+        XCTAssertThrowsError(try manager.refresh()) {
+            XCTAssertEqual(($0 as? TunnelNetworkFailure)?.recovery, .stop)
+        }
         try manager.restore()
         XCTAssertEqual(fake.routes.count, 1)
         XCTAssertEqual(fake.routes["0.0.0.0/1%en1"]?.0, "en1")
@@ -144,7 +218,9 @@ final class TunnelNetworkTests: XCTestCase {
         let fake = FakeNetwork(); let manager = TunnelNetwork(journalURL: path, command: fake.command)
         try manager.install(interface: "utun42", endpoint: "198.51.100.1", uid: 501)
         fake.physicalInterface = "en0"
-        XCTAssertThrowsError(try manager.refresh())
+        XCTAssertThrowsError(try manager.refresh()) {
+            XCTAssertEqual(($0 as? TunnelNetworkFailure)?.recovery, .rebuild)
+        }
         try manager.restore(); XCTAssertTrue(fake.routes.isEmpty)
     }
     func testLegacyJournalWithoutScopedRouteFieldsStillRecovers() throws {

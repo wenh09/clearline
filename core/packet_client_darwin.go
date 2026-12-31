@@ -48,6 +48,22 @@ func (d *darwinPacketDevice) Write(b []byte) (int, error) {
 }
 func (d *darwinPacketDevice) Close() error { return d.file.Close() }
 
+// Only the authenticated system helper can classify a route failure as
+// transient. Missing flags and ownership/DNS conflicts stay terminal.
+type tunnelReply struct {
+	Event     string `json:"event"`
+	Message   string `json:"message"`
+	Stage     string `json:"stage"`
+	Retryable bool   `json:"retryable"`
+}
+
+func (r tunnelReply) failure() error {
+	if r.Message == "" {
+		return connectionError{message: "系统隧道网络配置异常，请重新连接"}
+	}
+	return connectionError{message: "系统隧道：" + r.Message + "（" + r.Stage + "）", retryable: r.Retryable}
+}
+
 type packetSession struct {
 	conn     *net.UnixConn
 	stack    *packetStack
@@ -126,14 +142,10 @@ func openPacketSession(ctx context.Context, t Tunnel, endpoint, action string, r
 		}
 		n += more
 	}
-	var response struct {
-		Event   string `json:"event"`
-		Message string `json:"message"`
-		Stage   string `json:"stage"`
-	}
+	var response tunnelReply
 	if json.Unmarshal(data[:n], &response) != nil || response.Event != "device" {
 		if response.Event == "error" && response.Message != "" {
-			return nil, errors.New("系统隧道：" + response.Message + "（" + response.Stage + "）")
+			return nil, response.failure()
 		}
 		return nil, errors.New("无法创建系统隧道，请检查网络组件版本或其他 VPN")
 	}
@@ -164,7 +176,7 @@ func openPacketSession(ctx context.Context, t Tunnel, endpoint, action string, r
 	if e = decoder.Decode(&response); e != nil || response.Event != "applied" {
 		p.Close()
 		if response.Event == "error" && response.Message != "" {
-			return nil, errors.New("系统隧道：" + response.Message + "（" + response.Stage + "）")
+			return nil, response.failure()
 		}
 		return nil, errors.New("系统隧道或 DNS 接管失败，已请求恢复原网络")
 	}
@@ -184,6 +196,7 @@ func openPacketSession(ctx context.Context, t Tunnel, endpoint, action string, r
 	go func() {
 		defer close(s.restored)
 		for {
+			var response tunnelReply
 			if e := decoder.Decode(&response); e != nil {
 				reportFailure(errors.New("系统隧道服务已停止，正在恢复网络"))
 				return
@@ -192,7 +205,7 @@ func openPacketSession(ctx context.Context, t Tunnel, endpoint, action string, r
 				return
 			}
 			if response.Event == "error" {
-				reportFailure(errors.New("系统隧道网络配置异常，请重新连接"))
+				reportFailure(response.failure())
 				return
 			}
 		}

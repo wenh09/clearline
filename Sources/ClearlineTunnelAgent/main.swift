@@ -44,6 +44,8 @@ let listener = cl_listen()
 guard listener >= 0 else { exit(1) }
 let stateLock = NSLock()
 var currentSocket: Int32 = -1
+var monitoredSession: UUID?
+var refreshFailure: Error?
 var stopping = false
 signal(SIGTERM, SIG_IGN); signal(SIGINT, SIG_IGN)
 var signalSources: [DispatchSourceSignal] = []
@@ -59,10 +61,17 @@ for number in [SIGTERM, SIGINT] {
 let timer = DispatchSource.makeTimerSource(queue: .global())
 timer.schedule(deadline: .now() + 2, repeating: 2)
 timer.setEventHandler {
+    stateLock.lock(); let session = monitoredSession; stateLock.unlock()
+    guard let session else { return }
     do { try network.refresh() }
     catch {
-        stateLock.lock(); let current = currentSocket; stateLock.unlock()
-        if current >= 0 { shutdown(current, SHUT_RDWR) }
+        // Wake the reader and let the sole writer report the failure before
+        // restoring routes. A recycled socket must never close a new session.
+        stateLock.lock(); defer { stateLock.unlock() }
+        guard session == monitoredSession, currentSocket >= 0 else { return }
+        refreshFailure = error
+        monitoredSession = nil
+        shutdown(currentSocket, SHUT_RD)
     }
 }
 timer.resume()
@@ -101,12 +110,21 @@ while true {
                 try network.installSplit(interface: String(cString: name), endpoint: endpoint, uid: uid, clientPID: pid, domains: domains)
             } else { try network.install(interface: String(cString: name), endpoint: endpoint, uid: uid, clientPID: pid, coexist: initial["coexist"] as? Bool == true) }
             cl_timeout(socket, 0); event(socket, "applied")
+            stage = "refresh"
+            stateLock.lock(); monitoredSession = UUID(); stateLock.unlock()
             while let command = message(socket) { if command["action"] as? String == "disable" { break } }
+            stateLock.lock()
+            monitoredSession = nil
+            let failure = refreshFailure
+            refreshFailure = nil
+            stateLock.unlock()
+            if let failure { throw failure }
             try network.restore(owner: uid); event(socket, "restored")
         }
     } catch {
         let detail = (error as? TunnelNetworkFailure)?.errorDescription ?? "系统网络操作失败"
-        if let data = try? JSONSerialization.data(withJSONObject: ["event": "error", "stage": stage, "message": detail]), let value = String(data: data, encoding: .utf8) { _ = cl_write(socket, value + "\n") }
+        let recovery = (error as? TunnelNetworkFailure)?.recovery ?? .stop
+        if let data = try? JSONSerialization.data(withJSONObject: ["event": "error", "stage": stage, "message": detail, "retryable": recovery != .stop]), let value = String(data: data, encoding: .utf8) { _ = cl_write(socket, value + "\n") }
         do { try network.restore(owner: uid) } catch { failed = true }
     }
     stateLock.lock(); currentSocket = -1; stateLock.unlock()

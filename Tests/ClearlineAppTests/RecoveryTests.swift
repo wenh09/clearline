@@ -67,6 +67,9 @@ import Darwin
                 if command['action']=='network':
                     if not command['available']:
                         emit({'event':'transportState','state':'offline','stage':'waiting','proxyRetained':True})
+                        if (folder/'system-tunnel-lost').exists():
+                            emit({'event':'error','message':'fixture lost uplink','retryable':True})
+                            sys.exit(1)
                     else:
                         emit({'event':'transportState','state':'connecting','stage':'server','proxyRetained':True})
                         emit({'event':'recovered','retainsProxy':True,'profileID':'fixture','httpPort':18777,'socksPort':18778,'latencyMs':12})
@@ -359,6 +362,44 @@ import Darwin
                 if let data = bitmap.representation(using: .png, properties: [:]) { try data.write(to: URL(fileURLWithPath: path)) }
             }
         }
+        await stop(model, folder)
+    }
+    func testLostSystemTunnelWaitsOfflineAndRestartsOnlyOnceOnReturn() async throws {
+        let (model, folder) = try fixture(failures: 0, retained: true)
+        try Data().write(to: folder.appendingPathComponent("system-tunnel-lost"))
+        await loaded(model); model.networkChanged(.satisfied); model.connect()
+        await until { model.connected }
+        for cycle in 1...3 {
+            model.networkChanged(.unsatisfied)
+            await until { model.state == .reconnecting && !model.packetTunnelActive && model.statusNote == "网络暂不可用" }
+            for _ in 0..<30 { model.networkChanged(.unsatisfied); model.connectionDidWake() }
+            try? await Task.sleep(nanoseconds: 75_000_000)
+            XCTAssertEqual(count(folder), cycle)
+            XCTAssertNil(model.retryUntil)
+            for _ in 0..<30 { model.networkChanged(.satisfied, signature: "wifi") }
+            await until { model.connected }
+            XCTAssertTrue(model.packetTunnelActive)
+            XCTAssertEqual(count(folder), cycle + 1)
+        }
+        model.networkChanged(.unsatisfied)
+        await until { model.state == .reconnecting && !model.packetTunnelActive }
+        model.disconnect(); await until { model.state == .idle }
+        model.networkChanged(.satisfied)
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(count(folder), 4)
+        XCTAssertEqual(model.state, .idle)
+        await stop(model, folder)
+    }
+    func testReturnDuringCleanupWakesNextSessionImmediately() async throws {
+        let (model, folder) = try fixture(failures: 0, retained: true, pause: { _ in 60 })
+        try Data().write(to: folder.appendingPathComponent("system-tunnel-lost"))
+        await loaded(model); model.networkChanged(.satisfied); model.connect()
+        await until { model.connected }
+        model.networkChanged(.unsatisfied)
+        await until { model.state == .reconnecting && model.statusNote == "fixture lost uplink" }
+        model.networkChanged(.satisfied)
+        await until { model.connected }
+        XCTAssertEqual(count(folder), 2)
         await stop(model, folder)
     }
     func testRetainedRecoveryKeepsAgentAndPorts() async throws {

@@ -37,8 +37,11 @@ func capturePhysicalTunnel(ctx context.Context) (*physicalTunnel, error) {
 			name = parts[1]
 		}
 	}
+	if name == "" {
+		return nil, errors.New("正在等待 Wi-Fi 或以太网恢复")
+	}
 	if !regexp.MustCompile(`^(en|bridge|bond)[0-9]+$`).MatchString(name) {
-		return nil, errors.New("系统隧道需要可用的物理网络入口")
+		return nil, connectionError{message: "系统隧道需要可用的物理网络入口，请检查其他 VPN"}
 	}
 	iface, err := net.InterfaceByName(name)
 	if err != nil {

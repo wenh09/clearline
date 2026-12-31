@@ -19,7 +19,7 @@ type sessionOptions struct {
 }
 
 func defaultSessionOptions() sessionOptions {
-	return sessionOptions{command: transportCommand, retryDelay: func(attempt int) time.Duration { return time.Duration(min(30, 1<<min(attempt, 5))) * time.Second }, stableFor: 30 * time.Second}
+	return sessionOptions{command: transportCommand, retryDelay: func(attempt int) time.Duration { return time.Duration(min(12, 1<<min(attempt, 4))) * time.Second }, stableFor: 30 * time.Second}
 }
 func eventNumber(v any) int {
 	switch x := v.(type) {
@@ -31,6 +31,20 @@ func eventNumber(v any) int {
 		return int(x)
 	}
 	return 0
+}
+
+// Startup errors (permissions, mismatched helpers, invalid routes) must not
+// launch a retry loop. Once installed, loss of the device or control stream
+// requires a new session. Explicit safety errors always take precedence.
+func packetSessionError(err error, established bool) error {
+	var classified connectionError
+	if errors.As(err, &classified) {
+		return classified
+	}
+	if established {
+		return connectionError{message: "系统隧道已中断，正在恢复连接", retryable: true, cause: err}
+	}
+	return connectionError{message: err.Error(), cause: err}
 }
 
 // The frontend owns the local ports and routing policy for the whole enabled
@@ -209,8 +223,8 @@ func runSession(parent context.Context, r Request, input *bufio.Reader, output f
 	defer stats.Stop()
 	for {
 		select {
-		case <-packetFailure:
-			return connectionError{message: "系统隧道已中断，请检查后台服务后重新连接"}
+		case failure := <-packetFailure:
+			return packetSessionError(failure, true)
 		case <-ctx.Done():
 			return nil
 		case <-eof:
@@ -264,7 +278,11 @@ func runSession(parent context.Context, r Request, input *bufio.Reader, output f
 					recoveryStarted = time.Now()
 				}
 				state("recovering", "waiting", "正在恢复连接…", delay)
-				retryTimer = time.NewTimer(delay)
+				if retryTimer == nil {
+					retryTimer = time.NewTimer(delay)
+				} else {
+					retryTimer.Reset(delay)
+				}
 				retry = retryTimer.C
 				continue
 			}
@@ -304,7 +322,7 @@ func runSession(parent context.Context, r Request, input *bufio.Reader, output f
 					output(map[string]any{"event": "progress", "stage": "applying"})
 					packets, e = startPacketSession(ctx, retained, endpoint, routing)
 					if e != nil {
-						return connectionError{message: e.Error()}
+						return packetSessionError(e, false)
 					}
 					packetFailure = packets.done
 					if policy.Mode == "all" || policy.Mode == "full" {
@@ -312,11 +330,25 @@ func runSession(parent context.Context, r Request, input *bufio.Reader, output f
 					} else {
 						e = verifySplitPacketPath(ctx, retained, policy)
 					}
+					// Network loss can race the initial end-to-end checks.
+					// Never report ready for an already detached packet session.
+					select {
+					case failure := <-packetFailure:
+						return packetSessionError(failure, true)
+					default:
+					}
+					if failure := packets.deviceError(); failure != nil {
+						return packetSessionError(failure, true)
+					}
 					if e != nil {
-						if failure := packets.deviceError(); failure != nil {
-							e = failure
+						// The first check can fail before the helper samples a lost
+						// default route. Recheck the physical path before giving up.
+						if physical != nil {
+							if _, pathErr := capturePhysicalTunnel(ctx); pathErr != nil {
+								return pathErr
+							}
 						}
-						return connectionError{message: e.Error()}
+						return packetSessionError(e, false)
 					}
 				}
 				worker.ready = true
@@ -339,6 +371,9 @@ func runSession(parent context.Context, r Request, input *bufio.Reader, output f
 				if command.Available == nil {
 					continue
 				}
+				if *command.Available == online {
+					continue
+				}
 				if !*command.Available {
 					online = false
 					stopRetry()
@@ -350,9 +385,7 @@ func runSession(parent context.Context, r Request, input *bufio.Reader, output f
 						worker.stop()
 					}
 				} else {
-					if !online {
-						attempt = 0
-					}
+					attempt = 0
 					online = true
 					immediate = true
 					stopRetry()
