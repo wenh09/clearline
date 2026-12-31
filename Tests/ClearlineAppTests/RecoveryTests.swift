@@ -73,7 +73,11 @@ import Darwin
                     else:
                         emit({'event':'transportState','state':'connecting','stage':'server','proxyRetained':True})
                         emit({'event':'recovered','retainsProxy':True,'profileID':'fixture','httpPort':18777,'socksPort':18778,'latencyMs':12})
-                if command['action']=='check': emit({'event':'health','ok':True,'latencyMs':12,'checkID':command['id']})
+                if command['action']=='check':
+                    if (folder/'lease-changed').exists():
+                        emit({'event':'error','message':'fixture address changed','retryable':True})
+                        sys.exit(1)
+                    emit({'event':'health','ok':True,'latencyMs':12,'checkID':command['id']})
                 if command['action']=='speedTest': emit({'event':'speedResult','id':command['id'],'ok':True,'report':{'claude':{'skipped':True,'route':'tunnel','responseMs':0,'connectMs':0,'tlsMs':0,'status':0,'ok':False,'limited':False,'message':'未检测'},'ordinary':{'samples':3,'minMs':481,'maxMs':537,'warmMs':244,'warmSamples':2,'skipped':False,'route':'tunnel' if initial['routingMode']=='full' else 'direct','responseMs':503,'connectMs':1,'tlsMs':250,'status':200,'ok':True,'limited':False,'message':'已收到响应'},'download':{'route':'tunnel' if initial['routingMode']=='full' else 'direct','bodyMbps':126.0,'bodyDurationMs':317,'mbps':45.6,'bytes':5000000,'durationMs':877,'ok':True,'message':''},'checkedAt':'2026-11-03T10:00:00Z'}})
             """.write(to: core, atomically: true, encoding: .utf8)
         }
@@ -399,6 +403,21 @@ import Darwin
         await until { model.state == .reconnecting && model.statusNote == "fixture lost uplink" }
         model.networkChanged(.satisfied)
         await until { model.connected }
+        XCTAssertEqual(count(folder), 2)
+        await stop(model, folder)
+    }
+    func testAddressChangeRebuildsWhenPathNeverReportsOffline() async throws {
+        let (model, folder) = try fixture(failures: 0, retained: true)
+        try Data().write(to: folder.appendingPathComponent("lease-changed"))
+        await loaded(model); model.networkChanged(.satisfied, signature: "wifi-a"); model.connect()
+        await until { model.connected }
+        let agent = folder.appendingPathComponent("agent-pid")
+        let old = try XCTUnwrap(Int32(String(contentsOf: agent, encoding: .utf8)))
+        for _ in 0..<20 { model.networkChanged(.satisfied, signature: "wifi-b") }
+        await until { self.count(folder) == 2 && model.connected }
+        XCTAssertEqual(kill(old, 0), -1)
+        XCTAssertTrue(model.packetTunnelActive)
+        XCTAssertNil(model.statusNote)
         XCTAssertEqual(count(folder), 2)
         await stop(model, folder)
     }

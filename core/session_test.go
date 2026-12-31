@@ -426,3 +426,43 @@ func TestRepeatedNetworkEventsReplaceExactlyOneWorker(t *testing.T) {
 		}
 	}
 }
+
+func TestStalledRetainedTunnelNeedsFreshSessionOnlyWhileOnline(t *testing.T) {
+	started := time.Unix(100, 0)
+	loss := started.Add(time.Minute)
+	returned := loss.Add(time.Hour)
+	for _, tc := range []struct {
+		name                        string
+		now, recovery               time.Time
+		online, installed, expected bool
+	}{
+		{"stable session", returned, started, true, true, false},
+		{"no existing tunnel", returned, loss, true, false, false},
+		{"long offline", returned, loss, false, true, false},
+		{"fresh chance on network return", returned.Add(24 * time.Second), returned, true, true, false},
+		{"stuck retry", returned.Add(25 * time.Second), returned, true, true, true},
+		{"successful retry disarms deadline", returned.Add(time.Minute), started, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := retainedRecoveryExpired(tc.now, started, tc.recovery, tc.online, tc.installed); got != tc.expected {
+				t.Fatalf("full rebuild = %t, want %t", got, tc.expected)
+			}
+		})
+	}
+}
+
+func TestFailedRetainedPathCheckTriggersOneCleanStart(t *testing.T) {
+	temporary := errors.New("old route is stale")
+	if !retryableConnectionError(packetVerificationError(temporary, true)) {
+		t.Fatal("retained tunnel failure did not request a clean start")
+	}
+	if retryableConnectionError(packetVerificationError(temporary, false)) {
+		t.Fatal("repeated full verification failure would start a loop")
+	}
+	for _, retained := range []bool{false, true} {
+		conflict := connectionError{message: "DNS ownership lost"}
+		if retryableConnectionError(packetVerificationError(conflict, retained)) {
+			t.Fatal("ownership conflict cannot trigger reconnect")
+		}
+	}
+}

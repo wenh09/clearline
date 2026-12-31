@@ -36,11 +36,35 @@ public final class TunnelNetwork {
     private let lock = NSRecursiveLock()
     private var active: Journal?
     private var missingUplinkSamples = 0
+    // In-memory only. A Wi-Fi lease can change without changing the
+    // interface name, default gateway or the visible tunnel routes.
+    private var installedIPv4: Set<UInt32>?
+    var interfaceIPv4: ((String) -> Set<UInt32>?)?
     typealias SplitDNS = (isCurrent: () -> Bool, remove: () -> Void)
     private var splitDNS: SplitDNS?
     var configureSplitDNS: ([String]) throws -> SplitDNS = TunnelNetwork.addSplitDNS
     public init(journalURL: URL = URL(fileURLWithPath: TunnelNetwork.journalPath), command: (([String]) throws -> String)? = nil) {
         self.journalURL = journalURL; run = command ?? Self.command
+        // An injected network must never consult the real host interfaces.
+        if command == nil { interfaceIPv4 = Self.localIPv4 }
+    }
+    private static func localIPv4(_ interface: String) -> Set<UInt32>? {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0 else { return nil }
+        defer { freeifaddrs(head) }
+        var values = Set<UInt32>()
+        var current = head
+        while let entry = current {
+            defer { current = entry.pointee.ifa_next }
+            guard let address = entry.pointee.ifa_addr, address.pointee.sa_family == UInt8(AF_INET),
+                  String(cString: entry.pointee.ifa_name) == interface else { continue }
+            let ip = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
+            }
+            // Ignore link-local addresses during DHCP negotiation.
+            if ip != 0 && ip >> 16 != 0xa9fe { values.insert(ip) }
+        }
+        return values
     }
     public static func command(_ arguments: [String]) throws -> String {
         guard let executable = arguments.first, ["/sbin/route", "/sbin/ifconfig", "/usr/sbin/networksetup", "/usr/bin/dscacheutil", "/usr/bin/killall"].contains(executable) else { throw TunnelNetworkFailure("不支持的网络操作") }
@@ -85,7 +109,7 @@ public final class TunnelNetwork {
         for line in text.components(separatedBy: .newlines) { let pieces = line.split(separator: ":", maxSplits: 1); if pieces.count == 2 { result[pieces[0].trimmingCharacters(in: .whitespaces)] = pieces[1].trimmingCharacters(in: .whitespaces) } }
         return result
     }
-    private func physicalRoute() throws -> (interface: String, gateway: String) {
+    private func physicalRoute() throws -> (interface: String, gateway: String, addresses: Set<UInt32>?) {
         let unavailable = TunnelNetworkFailure("正在等待 Wi-Fi 或以太网恢复", recovery: .waitForUplink)
         guard let output = try? run(["/sbin/route", "-n", "get", "default"]) else { throw unavailable }
         let route = fields(output)
@@ -94,7 +118,9 @@ public final class TunnelNetwork {
             throw TunnelNetworkFailure("全局隧道需要直连的 Wi-Fi 或以太网入口，请先停用其他 VPN")
         }
         guard let gateway = route["gateway"], Self.validIPv4(gateway) else { throw unavailable }
-        return (interface, gateway)
+        let addresses = interfaceIPv4?(interface)
+        if addresses?.isEmpty == true { throw unavailable }
+        return (interface, gateway, addresses)
     }
     public static func validIPv4(_ text: String) -> Bool {
         var address = in_addr()
@@ -220,6 +246,7 @@ public final class TunnelNetwork {
         guard interface.range(of: "^utun[0-9]+$", options: .regularExpression) != nil, Self.validIPv4(endpoint) else { throw TunnelNetworkFailure("系统隧道参数无效") }
         guard !FileManager.default.fileExists(atPath: journalURL.path) else { throw TunnelNetworkFailure("请先恢复上一次系统隧道的网络设置") }
         let physical = try physicalRoute()
+        installedIPv4 = physical.addresses
         let entryGateway = physical.gateway
         var journal = Journal(uid: uid, interface: interface, endpoint: endpoint, clientPID: clientPID, gateways: [entryGateway], directInterface: physical.interface, directRoutes: [])
         if !coexist {
@@ -275,7 +302,7 @@ public final class TunnelNetwork {
         }
         // The existing two-second timer supplies the grace period. Keep the
         // tunnel and its resolver during short link drops, never on conflicts.
-        let physical: (interface: String, gateway: String)
+        let physical: (interface: String, gateway: String, addresses: Set<UInt32>?)
         do {
             physical = try physicalRoute()
             missingUplinkSamples = 0
@@ -287,6 +314,15 @@ public final class TunnelNetwork {
             throw TunnelNetworkFailure("网络接口已改变，正在重建连接", recovery: .rebuild)
         }
         try verifyEntry(journal.endpoint, ownedBy: journal.ownsServerRoute ? journal.interface : nil)
+        if let addresses = physical.addresses {
+            if let installedIPv4, installedIPv4 != addresses {
+                // The old scoped routes may still look valid while macOS rejects
+                // outbound sockets with EADDRNOTAVAIL. Recreate the whole session.
+                try verifyDirect(journal, gateway: journal.gateways.last ?? physical.gateway)
+                throw TunnelNetworkFailure("本机网络地址已变化，正在重建系统隧道", recovery: .rebuild)
+            }
+            installedIPv4 = addresses
+        }
         let current = physical.gateway
         if current != journal.gateways.last {
             let route = fields(try run(["/sbin/route", "-n", "get", journal.endpoint]))
@@ -315,6 +351,7 @@ public final class TunnelNetwork {
     public func restore(owner: UInt32? = nil) throws {
         lock.lock(); defer { lock.unlock() }
         missingUplinkSamples = 0
+        installedIPv4 = nil
         if journalURL.path == Self.journalPath, !FileManager.default.fileExists(atPath: journalURL.path), FileManager.default.fileExists(atPath: Self.legacyJournalPath) {
             try prepareDirectory()
             let attributes = try FileManager.default.attributesOfItem(atPath: Self.legacyJournalPath)

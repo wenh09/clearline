@@ -43,6 +43,56 @@ final class TunnelNetworkTests: XCTestCase {
         }
     }
     private func journal() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent("Clearline-network-test-" + UUID().uuidString) }
+    func testSameWiFiNewAddressRequiresFreshTunnelAfterShortDrop() throws {
+        let path = journal(); defer { try? FileManager.default.removeItem(at: path) }
+        let fake = FakeNetwork()
+        let manager = TunnelNetwork(journalURL: path, command: fake.command)
+        var addresses: Set<UInt32> = [0xc0000202]
+        manager.interfaceIPv4 = { name in
+            XCTAssertEqual(name, "en1")
+            return addresses
+        }
+        manager.configureSplitDNS = { _ in ({ true }, {}) }
+        try manager.install(interface: "utun42", endpoint: "198.51.100.1", uid: 501, coexist: true)
+        let before = fake.mutations
+        fake.uplinkMissing = true
+        try manager.refresh(); try manager.refresh()
+        fake.uplinkMissing = false
+        addresses = [0xc0000203]
+        XCTAssertThrowsError(try manager.refresh()) {
+            XCTAssertEqual(($0 as? TunnelNetworkFailure)?.recovery, .rebuild)
+        }
+        XCTAssertEqual(fake.mutations, before)
+        try manager.restore()
+        XCTAssertTrue(fake.routes.isEmpty)
+        try manager.install(interface: "utun43", endpoint: "198.51.100.1", uid: 501, coexist: true)
+        try manager.refresh()
+        try manager.restore()
+    }
+    func testUplinkChangeBetweenPollsAndTemporaryAddressGap() throws {
+        let path = journal(); defer { try? FileManager.default.removeItem(at: path) }
+        let fake = FakeNetwork()
+        let manager = TunnelNetwork(journalURL: path, command: fake.command)
+        var addresses: Set<UInt32>? = [0xc0000202]
+        manager.interfaceIPv4 = { _ in addresses }
+        try manager.install(interface: "utun42", endpoint: "198.51.100.1", uid: 501)
+        addresses = []
+        try manager.refresh()
+        addresses = nil
+        try manager.refresh()
+        addresses = [0xc0000202]
+        try manager.refresh()
+        addresses = [0xc0000203]
+        XCTAssertThrowsError(try manager.refresh()) {
+            XCTAssertEqual(($0 as? TunnelNetworkFailure)?.recovery, .rebuild)
+        }
+        fake.routes["198.51.100.1"] = ("utun77", "")
+        XCTAssertThrowsError(try manager.refresh()) {
+            XCTAssertEqual(($0 as? TunnelNetworkFailure)?.recovery, .stop)
+        }
+        try manager.restore()
+        XCTAssertEqual(fake.routes["198.51.100.1"]?.0, "utun77")
+    }
     func testMissingUplinkWaitsForConsecutiveSamplesWithoutMutatingRoutes() throws {
         let path = journal(); defer { try? FileManager.default.removeItem(at: path) }
         let fake = FakeNetwork()

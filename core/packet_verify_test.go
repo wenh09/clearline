@@ -99,6 +99,9 @@ func TestUDPExitCheckUsesDatagramPathAndRejectsDifferentExit(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			err := verifyUDPExit(ctx, dial, "192.0.2.1:3478", expected)
+			if err != nil && retryableConnectionError(packetVerificationError(err, true)) {
+				t.Fatal("UDP exit mismatch cannot trigger automatic recovery")
+			}
 			if (err == nil) != (expected == "198.51.100.42") {
 				t.Fatalf("exit matching failed: %v", err)
 			}

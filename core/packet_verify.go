@@ -331,7 +331,7 @@ func verifyUDPExit(ctx context.Context, dial dialConnection, target, expected st
 		return err
 	}
 	if ip.String() != expected {
-		return errors.New("UDP 出口与服务器通道出口不一致")
+		return connectionError{message: "UDP 出口与服务器通道出口不一致"}
 	}
 	return nil
 }
@@ -356,17 +356,25 @@ func verifyGlobalPacketPath(parent context.Context, t Tunnel, r *packetRouting) 
 		}
 	}
 	actual, err := verifyExitAt(ctx, direct, ipv4TraceURL)
-	if err != nil || actual.IP != expected.IP {
-		return errors.New("全局验证：系统 TCP 未经过原服务器")
+	if err != nil {
+		return errors.New("全局验证：无法读取系统 TCP 出口")
+	}
+	if actual.IP != expected.IP {
+		return connectionError{message: "全局验证：系统 TCP 未经过原服务器"}
 	}
 	if err = verifyUDPExit(ctx, direct.DialContext, target, expected.IP); err != nil {
+		if !retryableConnectionError(err) {
+			return err
+		}
 		return errors.New("全局验证：" + err.Error())
 	}
 	if r.policy.Mode == "full" {
-		return checkFullDNS(ctx, r)
+		err = checkFullDNS(ctx, r)
+	} else {
+		err = checkEffectiveDNS(ctx)
 	}
-	if err = checkEffectiveDNS(ctx); err != nil {
-		return err
+	if err != nil {
+		return connectionError{message: err.Error(), cause: err}
 	}
 	return nil
 }

@@ -47,6 +47,25 @@ func packetSessionError(err error, established bool) error {
 	return connectionError{message: err.Error(), cause: err}
 }
 
+// A retained tunnel gets a chance to recover without dropping system routes.
+// If that stalls, hand it back to the app for a clean start. Initial connection
+// attempts and time spent offline are outside this budget.
+const retainedRecoveryLimit = 25 * time.Second
+
+func retainedRecoveryExpired(now, started, recoveryStarted time.Time, online, installed bool) bool {
+	return online && installed && !recoveryStarted.Equal(started) && now.Sub(recoveryStarted) >= retainedRecoveryLimit
+}
+
+// A failed check on a retained tunnel can trigger one clean connection.
+// A fresh connection must pass all checks. Ownership and exit conflicts
+// always stop, including during recovery.
+func packetVerificationError(err error, retained bool) error {
+	if retained && retryableConnectionError(err) {
+		return connectionError{message: "恢复后系统隧道验证未通过，正在重建连接", retryable: true, cause: err}
+	}
+	return packetSessionError(err, false)
+}
+
 // The frontend owns the local ports and routing policy for the whole enabled
 // session. A replaceable worker owns only the encrypted transport.
 func runSession(parent context.Context, r Request, input *bufio.Reader, output func(any), options sessionOptions) error {
@@ -209,7 +228,9 @@ func runSession(parent context.Context, r Request, input *bufio.Reader, output f
 	restart := func(message string) {
 		stopRetry()
 		invalidate()
-		recoveryStarted = time.Now()
+		if recoveryStarted.Equal(started) {
+			recoveryStarted = time.Now()
+		}
 		immediate = true
 		state("recovering", "server", message, 0)
 		if worker != nil {
@@ -233,7 +254,10 @@ func runSession(parent context.Context, r Request, input *bufio.Reader, output f
 			if err := start(); err != nil {
 				return err
 			}
-		case <-stats.C:
+		case now := <-stats.C:
+			if retainedRecoveryExpired(now, started, recoveryStarted, online, packets != nil && everReady) {
+				return connectionError{message: "传输重试超时，正在重建系统隧道", retryable: true}
+			}
 			up, down := p.up.Load(), p.down.Load()
 			if packets != nil {
 				a, b := packets.bytes()
@@ -318,19 +342,25 @@ func runSession(parent context.Context, r Request, input *bufio.Reader, output f
 					go family.check(tunnel.ctx, tunnel)
 				}
 				retained.set(tunnel)
-				if r.PacketTunnel && packets == nil {
-					output(map[string]any{"event": "progress", "stage": "applying"})
-					packets, e = startPacketSession(ctx, retained, endpoint, routing)
-					if e != nil {
-						return packetSessionError(e, false)
+				if r.PacketTunnel {
+					if packets == nil {
+						output(map[string]any{"event": "progress", "stage": "applying"})
+						packets, e = startPacketSession(ctx, retained, endpoint, routing)
+						if e != nil {
+							return packetSessionError(e, false)
+						}
+						packetFailure = packets.done
+					} else {
+						output(map[string]any{"event": "progress", "stage": "checking"})
 					}
-					packetFailure = packets.done
+					// A worker HTTPS probe cannot verify macOS DNS, TCP or UDP.
+					// Validate the installed packet path on every replacement.
 					if policy.Mode == "all" || policy.Mode == "full" {
 						e = verifyGlobalPacketPath(ctx, retained, routing)
 					} else {
 						e = verifySplitPacketPath(ctx, retained, policy)
 					}
-					// Network loss can race the initial end-to-end checks.
+					// Network loss can race the end-to-end checks.
 					// Never report ready for an already detached packet session.
 					select {
 					case failure := <-packetFailure:
@@ -341,14 +371,17 @@ func runSession(parent context.Context, r Request, input *bufio.Reader, output f
 						return packetSessionError(failure, true)
 					}
 					if e != nil {
-						// The first check can fail before the helper samples a lost
+						if !retryableConnectionError(e) {
+							return e
+						}
+						// A check can fail before the helper samples a lost
 						// default route. Recheck the physical path before giving up.
 						if physical != nil {
 							if _, pathErr := capturePhysicalTunnel(ctx); pathErr != nil {
 								return pathErr
 							}
 						}
-						return packetSessionError(e, false)
+						return packetVerificationError(e, everReady)
 					}
 				}
 				worker.ready = true
@@ -387,6 +420,7 @@ func runSession(parent context.Context, r Request, input *bufio.Reader, output f
 				} else {
 					attempt = 0
 					online = true
+					recoveryStarted = time.Now()
 					immediate = true
 					stopRetry()
 					if worker == nil {
