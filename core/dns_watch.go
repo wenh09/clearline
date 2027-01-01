@@ -95,3 +95,36 @@ func (o *originalDNS) resolve(ctx context.Context, query []byte) (*originalDNS, 
 	}
 	return nil, nil, errors.New("网络切换中，请重新解析域名")
 }
+
+// macOS publishes the supplemental resolver and a newly attached VPN's
+// default resolver separately. Re-read both the DNS path and its priority
+// within the existing verification deadline. Never modify another resolver.
+func verifyResolverPriority(ctx context.Context, r *packetRouting, read func(context.Context) (string, error), delay time.Duration) error {
+	failure := errors.New("全局验证：临时 DNS 未取得优先级")
+	if r == nil || r.original == nil {
+		return failure
+	}
+	for attempt := 0; attempt < 4; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+			delay *= 2
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		r.networkChanged()
+		current, err := r.original.current(ctx)
+		if err != nil {
+			continue
+		}
+		config, err := read(ctx)
+		if err == nil && r.ownsFullDNS(config, current) {
+			return ctx.Err()
+		}
+	}
+	return failure
+}

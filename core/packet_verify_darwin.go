@@ -28,9 +28,12 @@ func checkScopedDNS(ctx context.Context, domains []string) error {
 // Check macOS host resolution itself. This build uses a pure-Go resolver
 // internally, which does not exercise mDNSResponder's supplemental rules.
 func checkFullDNS(ctx context.Context, r *packetRouting) error {
-	output, err := exec.CommandContext(ctx, "/usr/sbin/scutil", "--dns").Output()
-	if err != nil || !r.ownsFullDNS(string(output)) {
-		return errors.New("全局验证：临时 DNS 未取得优先级")
+	err := verifyResolverPriority(ctx, r, func(ctx context.Context) (string, error) {
+		output, err := exec.CommandContext(ctx, "/usr/sbin/scutil", "--dns").Output()
+		return string(output), err
+	}, 250*time.Millisecond)
+	if err != nil {
+		return err
 	}
 	var nonce [12]byte
 	if _, err = rand.Read(nonce[:]); err != nil {

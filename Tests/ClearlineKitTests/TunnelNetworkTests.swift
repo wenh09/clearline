@@ -8,6 +8,7 @@ final class TunnelNetworkTests: XCTestCase {
         var mutations: [[String]] = []
         var failPrefix: String?
         var gateway = "192.0.2.1"
+        var ipv6Router: (String, String)?
         var physicalInterface = "en1"
         var uplinkMissing = false
         var clonedEntry = false
@@ -22,12 +23,16 @@ final class TunnelNetworkTests: XCTestCase {
                 let scope = args.firstIndex(of: "-ifscope").map { args[$0 + 1] }
                 let key = base + (scope.map { "%" + $0 } ?? "")
                 if action == "get" {
+                    if key == "default" && args.contains("-inet6") {
+                        guard let (device, router) = ipv6Router else { throw TunnelNetworkFailure("no IPv6") }
+                        return "destination: ::\nmask: default\ninterface: \(device)\ngateway: \(router)\n"
+                    }
                     if key == "default" && uplinkMissing { throw TunnelNetworkFailure("no default route") }
                     if let route = routes[key] ?? (scope == nil ? nil : routes[base]) {
                         let scoped = scope != nil && routes[key] != nil
                         let flags = clonedEntry && key == "198.51.100.1" ? "<UP,GATEWAY,HOST,WASCLONED,IFSCOPE>" : "<UP,GATEWAY,STATIC" + (scoped ? ",IFSCOPE" : "") + (taggedScoped.contains(key) ? ",PROTO1" : "") + ">"
                         let destination = base.contains("/") ? String(base.split(separator: "/")[0]) : base
-                        return "destination: \(destination)\nmask: \(base.hasSuffix("/1") ? "128.0.0.0" : "default")\ninterface: \(route.0)\ngateway: \(route.1)\nflags: \(flags)\n"
+                        return "destination: \(destination)\nmask: \(base.hasSuffix("/1") ? (base.contains(":") ? "8000::" : "128.0.0.0") : "default")\ninterface: \(route.0)\ngateway: \(route.1)\nflags: \(flags)\n"
                     }
                     return "destination: default\nmask: default\ninterface: \(physicalInterface)\ngateway: \(gateway)\n"
                 }
@@ -231,6 +236,78 @@ final class TunnelNetworkTests: XCTestCase {
             XCTAssertEqual(fake.routes[prefix + "%en1"]?.1, fake.gateway)
         }
         try manager.restore(owner: 501)
+        XCTAssertTrue(fake.routes.isEmpty)
+    }
+    func testScopedIPv6DirectAndCrashRecovery() throws {
+        let path = journal(); defer { try? FileManager.default.removeItem(at: path) }
+        let fake = FakeNetwork()
+        fake.ipv6Router = ("en1", "fe80::1%en1")
+        let manager = TunnelNetwork(journalURL: path, command: fake.command)
+        manager.configureSplitDNS = { _ in ({ true }, {}) }
+        try manager.install(interface: "utun42", endpoint: "198.51.100.1", uid: 501, coexist: true)
+        for prefix in ["::/1", "8000::/1"] {
+            XCTAssertEqual(fake.routes[prefix]?.0, "utun42")
+            XCTAssertEqual(fake.routes[prefix + "%en1"]?.0, "en1")
+            XCTAssertEqual(fake.routes[prefix + "%en1"]?.1, "fe80::1%en1")
+            XCTAssertTrue(fake.taggedScoped.contains(prefix + "%en1"))
+        }
+        let before = fake.mutations
+        try manager.refresh()
+        XCTAssertEqual(before, fake.mutations)
+        try TunnelNetwork(journalURL: path, command: fake.command).restore()
+        XCTAssertTrue(fake.routes.isEmpty)
+    }
+    func testIPv6ArrivesLateChangesAndDisappears() throws {
+        let path = journal(); defer { try? FileManager.default.removeItem(at: path) }
+        let fake = FakeNetwork()
+        let manager = TunnelNetwork(journalURL: path, command: fake.command)
+        manager.configureSplitDNS = { _ in ({ true }, {}) }
+        try manager.install(interface: "utun42", endpoint: "198.51.100.1", uid: 501, coexist: true)
+        for bad in [("en1", "fe80::1%en2"), ("utun7", "fe80::1%utun7"), ("en1", "-bogus"), ("en1","::1")] {
+            fake.ipv6Router = bad
+            try manager.refresh()
+            XCTAssertNil(fake.routes["::/1%en1"])
+        }
+        for router in ["fe80::1", "fe80::2"] {
+            fake.ipv6Router = ("en1", router)
+            try manager.refresh()
+            XCTAssertEqual(fake.routes["::/1%en1"]?.1, router + "%en1")
+        }
+        fake.ipv6Router = nil
+        try manager.refresh()
+        XCTAssertNil(fake.routes["::/1%en1"])
+        XCTAssertNil(fake.routes["8000::/1%en1"])
+        XCTAssertEqual(fake.routes["::/1"]?.0, "utun42")
+        try manager.restore()
+        XCTAssertTrue(fake.routes.isEmpty)
+    }
+    func testIPv6DoesNotClaimExistingOrReplacedRoutes() throws {
+        let path = journal(); defer { try? FileManager.default.removeItem(at: path) }
+        let fake = FakeNetwork()
+        fake.ipv6Router = ("en1", "fe80::1%en1")
+        fake.routes["::/1%en1"] = ("en1", "fe80::5%en1")
+        let manager = TunnelNetwork(journalURL: path, command: fake.command)
+        manager.configureSplitDNS = { _ in ({ true }, {}) }
+        try manager.install(interface: "utun42", endpoint: "198.51.100.1", uid: 501, coexist: true)
+        XCTAssertFalse(fake.taggedScoped.contains("::/1%en1"))
+        fake.taggedScoped.remove("8000::/1%en1")
+        try manager.restore()
+        XCTAssertEqual(fake.routes["::/1%en1"]?.1, "fe80::5%en1")
+        XCTAssertEqual(fake.routes["8000::/1%en1"]?.1, "fe80::1%en1")
+        XCTAssertEqual(fake.routes.count, 2)
+    }
+    func testIPv6ScopedAddFailureLeavesTunnelIntact() throws {
+        let path = journal(); defer { try? FileManager.default.removeItem(at: path) }
+        let fake = FakeNetwork()
+        fake.ipv6Router = ("en1", "fe80::1%en1")
+        fake.failPrefix = "8000::/1%en1"
+        let manager = TunnelNetwork(journalURL: path, command: fake.command)
+        manager.configureSplitDNS = { _ in ({ true }, {}) }
+        try manager.install(interface: "utun42", endpoint: "198.51.100.1", uid: 501, coexist: true)
+        XCTAssertEqual(fake.routes["::/1"]?.0, "utun42")
+        XCTAssertEqual(fake.routes["8000::/1"]?.0, "utun42")
+        XCTAssertEqual(fake.routes["0.0.0.0/1%en1"]?.0, "en1")
+        try manager.restore()
         XCTAssertTrue(fake.routes.isEmpty)
     }
     func testScopedRoutePartialFailureRestoresEarlierIntent() throws {

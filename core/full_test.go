@@ -111,7 +111,8 @@ func TestFullResolverPrioritiesAndProbe(t *testing.T) {
 	r, remote, _, _ := fullFixture(t)
 	vpn := "resolver #1\n nameserver[0] : 192.0.2.53\n order : 5000\n"
 	own := "resolver #2\n nameserver[0] : 198.18.0.2\n order : 1\n"
-	if !r.ownsFullDNS(vpn+own) || r.ownsFullDNS(vpn) || r.ownsFullDNS(own+"resolver #3\n nameserver[0] : 203.0.113.53\n") || r.ownsFullDNS(own+"resolver #3\n nameserver[0] : 192.0.2.53\n order : 1\n") {
+	owns := func(config string) bool { return r.ownsFullDNS(config, r.original) }
+	if !owns(vpn+own) || owns(vpn) || owns(own+"resolver #3\n nameserver[0] : 203.0.113.53\n") || owns(own+"resolver #3\n nameserver[0] : 192.0.2.53\n order : 1\n") {
 		t.Fatal("resolver validation")
 	}
 	seen := make(chan struct{}, 1)

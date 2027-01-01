@@ -29,6 +29,8 @@ public final class TunnelNetwork {
         // Optional fields keep journals from earlier components recoverable.
         var directInterface: String?
         var directRoutes: [String]?
+        var directIPv6Gateway: String?
+        var directIPv6Routes: [String]?
         var dns: [DNSSnapshot] = []
     }
     private let journalURL: URL
@@ -213,7 +215,7 @@ public final class TunnelNetwork {
     }
     private static let directPrefixes = ["0.0.0.0/1", "128.0.0.0/1"]
     private func scopedRoute(_ prefix: String, _ interface: String) -> [String: String] {
-        (try? run(["/sbin/route", "-n", "get", "-inet", prefix, "-ifscope", interface])).map(fields) ?? [:]
+        (try? run(["/sbin/route", "-n", "get", prefix.contains(":") ? "-inet6" : "-inet", prefix, "-ifscope", interface])).map(fields) ?? [:]
     }
     private func physicalBypass(_ route: [String: String], prefix: String, interface: String, gateways: [String], owned: Bool = false) -> Bool {
         let destination = String(prefix.split(separator: "/")[0])
@@ -222,6 +224,61 @@ public final class TunnelNetwork {
             && route["mask"] == "128.0.0.0" && route["interface"] == interface
             && gateways.contains(route["gateway"] ?? "") && flags.contains("STATIC") && flags.contains("IFSCOPE")
             && !flags.contains("WASCLONED") && (!owned || flags.contains("PROTO1"))
+    }
+    // A physical IPv6 router may appear after DHCPv4, or be absent on a
+    // hotspot. Only use a verified gateway on the same physical interface.
+    private func ipv6Gateway(_ interface: String) -> String? {
+        guard let output = try? run(["/sbin/route", "-n", "get", "-inet6", "default"]) else { return nil }
+        let route = fields(output)
+        guard route["interface"] == interface, route["mask"] == "default",
+              let gateway = route["gateway"] else { return nil }
+        let parts = gateway.components(separatedBy: "%")
+        guard parts.count == 1 || (parts.count == 2 && parts[1] == interface) else { return nil }
+        var address = in6_addr()
+        guard inet_pton(AF_INET6, parts[0], &address) == 1 else { return nil }
+        let bytes = address.__u6_addr.__u6_addr8
+        if bytes.0 == 0xfe && bytes.1 & 0xc0 == 0x80 { return parts[0] + "%" + interface }
+        guard parts.count == 1, bytes.0 & 0xe0 == 0x20 || bytes.0 & 0xfe == 0xfc else { return nil }
+        return gateway
+    }
+    private static let directIPv6Prefixes = ["::/1", "8000::/1"]
+    private func removeDirectIPv6(_ journal: Journal) throws {
+        guard let interface = journal.directInterface, let gateway = journal.directIPv6Gateway else { return }
+        for prefix in (journal.directIPv6Routes ?? []).reversed() where Self.directIPv6Prefixes.contains(prefix) {
+            let route = scopedRoute(prefix, interface)
+            let flags = route["flags"] ?? ""
+            let destination = String(prefix.dropLast(2))
+            guard route["interface"] == interface, route["gateway"] == gateway,
+                  route["destination"] == destination || (destination == "::" && route["destination"] == "default"),
+                  route["mask"] == "8000::", flags.contains("STATIC"), flags.contains("IFSCOPE"),
+                  flags.contains("PROTO1"), !flags.contains("WASCLONED") else { continue }
+            _ = try run(["/sbin/route", "-n", "delete", "-inet6", prefix, gateway, "-ifscope", interface])
+        }
+    }
+    private func updateDirectIPv6(_ journal: inout Journal) throws {
+        guard let interface = journal.directInterface else { return }
+        let gateway = ipv6Gateway(interface)
+        guard gateway != journal.directIPv6Gateway else { return }
+        try removeDirectIPv6(journal)
+        journal.directIPv6Routes = []
+        journal.directIPv6Gateway = gateway
+        try store(journal)
+        guard let gateway else { return }
+        for prefix in Self.directIPv6Prefixes {
+            let before = scopedRoute(prefix, interface)
+            // Never replace or claim a scoped route from another service.
+            if before["mask"] == "8000::", before["flags"]?.contains("IFSCOPE") == true { continue }
+            journal.directIPv6Routes?.append(prefix)
+            try store(journal)
+            // IPv6 direct is optional. A failed add cannot disable IPv4 or
+            // relax the two unscoped IPv6 routes into the packet tunnel.
+            do {
+                _ = try run(["/sbin/route", "-n", "add", "-inet6", prefix, gateway, "-ifscope", interface, "-proto1"])
+            } catch {
+                journal.directIPv6Routes?.removeLast()
+                try store(journal)
+            }
+        }
     }
     private func checkScopedOwnership(_ route: [String: String], owned: Bool) throws {
         // A disappeared bypass can be rebuilt. A replacement owned by someone
@@ -278,6 +335,7 @@ public final class TunnelNetwork {
                 journal.directRoutes?.append(prefix); try store(journal)
                 _ = try run(["/sbin/route", "-n", "add", "-inet", prefix, entryGateway, "-ifscope", physical.interface, "-proto1"])
             }
+            if coexist { try updateDirectIPv6(&journal) }
             for prefix in ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"] {
                 journal.routes.append(prefix); try store(journal)
                 _ = try run(["/sbin/route", "-n", "add", prefix.contains(":") ? "-inet6" : "-inet", prefix, "-interface", interface])
@@ -341,6 +399,7 @@ public final class TunnelNetwork {
             if journal.ownsServerRoute { _ = try run(["/sbin/route", "-n", stillOwned ? "change" : "add", "-host", journal.endpoint, current]) }
         }
         try verifyDirect(journal, gateway: current)
+        if splitDNS != nil { try updateDirectIPv6(&journal) }
         // Keep both gateways for rollback only until the move has succeeded.
         if journal.gateways.count > 1 {
             journal.gateways = [current]
@@ -378,6 +437,7 @@ public final class TunnelNetwork {
             let route = (try? run(["/sbin/route", "-n", "get", prefix.contains(":") ? "-inet6" : "-inet", prefix])).map(fields) ?? [:]
             if route["interface"] == journal.interface { _ = try run(["/sbin/route", "-n", "delete", prefix.contains(":") ? "-inet6" : "-inet", prefix, "-interface", journal.interface]) }
         }
+        try removeDirectIPv6(journal)
         if let interface = journal.directInterface {
             for prefix in (journal.directRoutes ?? []).reversed() {
                 let route = scopedRoute(prefix, interface)

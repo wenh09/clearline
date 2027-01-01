@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -254,7 +255,15 @@ func (r *packetRouting) directMapped(ctx context.Context, name string, ipv6 bool
 				if out == nil {
 					out = r.direct
 				}
-				return out.DialContext(ctx, network, net.JoinHostPort(a.ip.String(), port))
+				conn, err := out.DialContext(ctx, network, net.JoinHostPort(a.ip.String(), port))
+				// A cached AAAA mapping may survive a change to an IPv4-only
+				// uplink. Retry the same name once before sending any data.
+				// Only a verified public A mapping can be dialed here.
+				if err != nil && ipv6 && a.ip.Is6() && ctx.Err() == nil &&
+					(errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EADDRNOTAVAIL)) {
+					return r.directMapped(ctx, name, false, network, port)
+				}
+				return conn, err
 			}
 		}
 		if attempt == 1 {
@@ -316,8 +325,8 @@ func originalServers(output string) []string {
 // Permit the pre-existing VPN resolver to coexist with the temporary
 // resolver, but reject an unrelated resolver, an equal-priority default,
 // or a competing route for domains outside the exception list.
-func (r *packetRouting) ownsFullDNS(config string) bool {
-	if r.original == nil {
+func (r *packetRouting) ownsFullDNS(config string, snapshot *originalDNS) bool {
+	if snapshot == nil {
 		return false
 	}
 	var owned bool
@@ -349,7 +358,7 @@ func (r *packetRouting) ownsFullDNS(config string) bool {
 			continue
 		}
 		for _, ip := range servers {
-			if !slices.Contains(r.original.servers, net.JoinHostPort(ip, "53")) {
+			if !slices.Contains(snapshot.servers, net.JoinHostPort(ip, "53")) {
 				return false
 			}
 		}
